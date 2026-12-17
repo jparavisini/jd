@@ -1,0 +1,810 @@
+"""Generic Johnny.Decimal taxonomy engine backed by a configurable YAML file.
+
+Owns config/index discovery, comment-preserving YAML reads/writes, querying,
+ID allocation, mutations, path resolution, and pure text rendering.
+"""
+
+from __future__ import annotations
+
+import os
+import re
+import shutil
+from dataclasses import dataclass
+from pathlib import Path
+from typing import Any
+
+from ruamel.yaml import YAML
+from ruamel.yaml.comments import CommentedMap
+
+AREA_RE = re.compile(r"^(\d{2})-(\d{2})$")
+DEFAULT_INDEX_NAMES = (".jd.yaml", "jd.yaml", "index.yaml")
+
+
+class JDError(RuntimeError):
+    """Runtime or state error (missing file, unknown target, duplicate slot)."""
+
+
+class JDUsageError(ValueError):
+    """Invalid user argument or syntax error (CLI exit code 2)."""
+
+
+@dataclass(frozen=True)
+class JDConfig:
+    index: Path | None
+    root: Path | None
+    separator: str = " "
+
+
+def _xdg_config_path() -> Path:
+    base = Path(os.environ.get("XDG_CONFIG_HOME") or (Path.home() / ".config"))
+    return base / "jd/config.yaml"
+
+
+def _read_yaml_dict(path: Path) -> dict[str, Any]:
+    if not path.exists():
+        return {}
+    data = YAML(typ="safe").load(path.read_text(encoding="utf-8"))
+    if data is None:
+        return {}
+    if not isinstance(data, dict):
+        raise JDError(f"Invalid config YAML at {path}: expected a mapping")
+    return data
+
+
+def _find_index_in_dir(directory: Path) -> Path | None:
+    for name in DEFAULT_INDEX_NAMES:
+        candidate = directory / name
+        if candidate.is_file():
+            return candidate.resolve()
+    return None
+
+
+def _walk_up_for_index(start: Path) -> Path | None:
+    """Walk upward from ``start`` (stopping at ``$HOME`` or ``/``) for a JD YAML file."""
+    home = Path.home().resolve()
+    cur = start.resolve()
+    while True:
+        found = _find_index_in_dir(cur)
+        if found is not None:
+            return found
+        if cur == home or cur == cur.parent:
+            return None
+        cur = cur.parent
+
+
+def _validate_separator(sep: str) -> str:
+    if not sep or "/" in sep or "\\" in sep or "\n" in sep or "\t" in sep:
+        raise JDUsageError(f"Invalid separator: {sep!r}")
+    return sep
+
+
+def resolve_config(
+    *,
+    config_path: Path | None = None,
+    index_override: str | Path | None = None,
+    root_override: Path | None = None,
+    separator_override: str | None = None,
+    cwd: Path | None = None,
+) -> JDConfig:
+    """Resolve ``(index, root, separator)`` from flags, env, XDG config, or upward walk.
+
+    Never falls back to any hardcoded personal directory. When ``root`` is set
+    explicitly without ``index``, only looks inside that root.
+    """
+    explicit_cfg = config_path or (Path(os.environ["JD_CONFIG"]) if os.environ.get("JD_CONFIG") else None)
+    cfg_file = (explicit_cfg or _xdg_config_path()).expanduser()
+    if explicit_cfg is not None and not cfg_file.exists():
+        raise JDError(f"Config file not found: {cfg_file}")
+    raw = _read_yaml_dict(cfg_file)
+
+    raw_sep = (
+        separator_override
+        if separator_override is not None
+        else os.environ.get("JD_SEPARATOR")
+        if "JD_SEPARATOR" in os.environ
+        else raw.get("separator", " ")
+    )
+    separator = _validate_separator(str(raw_sep))
+
+    raw_index = index_override or os.environ.get("JD_INDEX") or raw.get("index")
+    raw_root = root_override or os.environ.get("JD_ROOT") or raw.get("root")
+
+    if str(raw_index) == "-":
+        resolved_root = Path(raw_root).expanduser().resolve() if raw_root else (cwd or Path.cwd()).resolve()
+        return JDConfig(index=None, root=resolved_root, separator=separator)
+
+    index_path: Path | None = Path(raw_index).expanduser().resolve() if raw_index else None
+    root_dir: Path | None = Path(raw_root).expanduser().resolve() if raw_root else None
+
+    if index_path is None:
+        if root_dir is not None:
+            index_path = _find_index_in_dir(root_dir)
+        else:
+            index_path = _walk_up_for_index((cwd or Path.cwd()).resolve())
+
+    if root_dir is None and index_path is not None:
+        root_dir = index_path.parent
+
+    return JDConfig(index=index_path, root=root_dir, separator=separator)
+
+
+def _find_dir_by_prefix(parent: Path, prefix: str) -> Path | None:
+    """Match an existing subdirectory starting with ``<prefix>``, followed by space, ``_``, or ``-``."""
+    if not parent.is_dir():
+        return None
+    delimiters = (" ", "_", "-")
+    matches = sorted(
+        (
+            d
+            for d in parent.iterdir()
+            if d.is_dir() and any(d.name.startswith(f"{prefix}{sep}") for sep in delimiters)
+        ),
+        key=lambda d: (len(d.name), d.name),
+    )
+    if matches:
+        return matches[0]
+    exact = parent / prefix
+    return exact if exact.is_dir() else None
+
+
+def _normalize_cat_key(cat_key: Any) -> tuple[str, str]:
+    """Return ``(cat_num, cat_prefix)``: ``0 -> ("00", "00")``, ``"21.web" -> ("21", "21.web")``."""
+    raw = str(cat_key).strip()
+    if "." in raw:
+        head, tail = raw.split(".", 1)
+        num = head.zfill(2) if head.isdigit() else head
+        return num, f"{num}.{tail}"
+    num = raw.zfill(2) if raw.isdigit() else raw
+    return num, num
+
+
+def _format_dir_name(prefix: str, name: str, separator: str) -> str:
+    clean = name.strip()
+    if separator != " ":
+        clean = re.sub(r"\s+", separator, clean)
+    return f"{prefix}{separator}{clean}"
+
+
+@dataclass(frozen=True)
+class AreaRecord:
+    area_range: str
+    name: str
+
+    def to_dict(self) -> dict[str, Any]:
+        return {"area": self.area_range, "name": self.name}
+
+
+@dataclass(frozen=True)
+class CategoryRecord:
+    area_range: str
+    area_name: str
+    raw_key: Any
+    cat_num: str
+    cat_prefix: str
+    name: str
+    has_ids: bool
+
+    def to_dict(self) -> dict[str, Any]:
+        return {
+            "category": self.cat_prefix,
+            "name": self.name,
+            "area": self.area_range,
+            "area_name": self.area_name,
+            "has_ids": self.has_ids,
+        }
+
+
+@dataclass(frozen=True)
+class JDEntry:
+    """One selectable Johnny.Decimal target (leaf ``XX.YY`` or ID-less category ``XX``)."""
+
+    jd_id: str
+    name: str
+    cat_num: str
+    cat_prefix: str
+    cat_name: str
+    area_range: str
+    area_name: str
+    is_category_only: bool = False
+
+    @property
+    def label(self) -> str:
+        return f"{self.jd_id} {self.name}"
+
+    def to_dict(self) -> dict[str, Any]:
+        return {
+            "id": self.jd_id,
+            "name": self.name,
+            "category": self.cat_prefix,
+            "category_name": self.cat_name,
+            "area": self.area_range,
+            "area_name": self.area_name,
+            "category_only": self.is_category_only,
+        }
+
+
+def _new_yaml_rt() -> YAML:
+    yaml_rt = YAML()
+    yaml_rt.preserve_quotes = True
+    yaml_rt.indent(mapping=2, sequence=4, offset=2)
+    return yaml_rt
+
+
+class JDTaxonomy:
+    """Comment-preserving reader, writer, path resolver, and renderer for a JD taxonomy."""
+
+    def __init__(
+        self,
+        data: CommentedMap,
+        yaml_rt: YAML,
+        *,
+        index_path: Path | None = None,
+        root: Path | None = None,
+        separator: str = " ",
+    ) -> None:
+        self.index_path = Path(index_path) if index_path is not None else None
+        self.root = Path(root) if root is not None else (self.index_path.parent if self.index_path else Path.cwd())
+        self.separator = _validate_separator(separator)
+        self._data = data
+        self._yaml = yaml_rt
+        self._areas: dict[str, AreaRecord] = {}
+        self._categories: dict[str, CategoryRecord] = {}
+        self._entries: dict[str, JDEntry] = {}
+        self._rebuild_views()
+
+    @classmethod
+    def loads(cls, text: str, *, root: Path | None = None, separator: str = " ") -> JDTaxonomy:
+        yaml_rt = _new_yaml_rt()
+        raw = yaml_rt.load(text)
+        if not isinstance(raw, dict) or not isinstance(raw.get("areas"), dict):
+            raise JDError("Invalid Johnny.Decimal YAML: missing top-level 'areas' mapping")
+        return cls(raw, yaml_rt, index_path=None, root=root, separator=separator)
+
+    @classmethod
+    def load(
+        cls,
+        index_path: Path,
+        *,
+        root: Path | None = None,
+        separator: str = " ",
+    ) -> JDTaxonomy:
+        path = Path(index_path).resolve()
+        if not path.is_file():
+            raise JDError(f"Taxonomy index not found: {path}")
+        yaml_rt = _new_yaml_rt()
+        raw = yaml_rt.load(path.read_text(encoding="utf-8"))
+        if not isinstance(raw, dict) or not isinstance(raw.get("areas"), dict):
+            raise JDError(f"Invalid Johnny.Decimal YAML at {path}: missing top-level 'areas' mapping")
+        resolved_root = Path(root).resolve() if root is not None else path.parent
+        return cls(raw, yaml_rt, index_path=path, root=resolved_root, separator=separator)
+
+    def _rebuild_views(self) -> None:
+        self._areas.clear()
+        self._categories.clear()
+        self._entries.clear()
+
+        for area_range, area in (self._data.get("areas") or {}).items():
+            if not isinstance(area, dict) or "name" not in area:
+                raise JDError(f"Malformed area '{area_range}': missing 'name'")
+            area_range_s = str(area_range)
+            area_name = str(area["name"])
+            self._areas[area_range_s] = AreaRecord(area_range=area_range_s, name=area_name)
+
+            for cat_key, cat in (area.get("categories") or {}).items():
+                if not isinstance(cat, dict) or "name" not in cat:
+                    raise JDError(f"Malformed category '{cat_key}' in area '{area_range_s}': missing 'name'")
+                cat_num, cat_prefix = _normalize_cat_key(cat_key)
+                cat_name = str(cat["name"])
+                ids_map = cat.get("ids") or {}
+                has_ids = bool(ids_map)
+                self._categories[cat_prefix] = CategoryRecord(
+                    area_range=area_range_s,
+                    area_name=area_name,
+                    raw_key=cat_key,
+                    cat_num=cat_num,
+                    cat_prefix=cat_prefix,
+                    name=cat_name,
+                    has_ids=has_ids,
+                )
+                if has_ids:
+                    for id_key, id_name in ids_map.items():
+                        jd_id = f"{cat_prefix}.{str(id_key).zfill(2)}"
+                        self._entries[jd_id] = JDEntry(
+                            jd_id=jd_id,
+                            name=str(id_name),
+                            cat_num=cat_num,
+                            cat_prefix=cat_prefix,
+                            cat_name=cat_name,
+                            area_range=area_range_s,
+                            area_name=area_name,
+                            is_category_only=False,
+                        )
+                else:
+                    self._entries[cat_prefix] = JDEntry(
+                        jd_id=cat_prefix,
+                        name=cat_name,
+                        cat_num=cat_num,
+                        cat_prefix=cat_prefix,
+                        cat_name=cat_name,
+                        area_range=area_range_s,
+                        area_name=area_name,
+                        is_category_only=True,
+                    )
+
+    # --- Queries ---
+
+    def areas(self) -> list[AreaRecord]:
+        return list(self._areas.values())
+
+    def categories(self, scope: str | None = None) -> list[CategoryRecord]:
+        cats = list(self._categories.values())
+        if not scope:
+            return cats
+        norm = scope.strip()
+        if norm in self._areas:
+            return [c for c in cats if c.area_range == norm]
+        _, cat_prefix = _normalize_cat_key(norm)
+        if cat_prefix in self._categories:
+            return [self._categories[cat_prefix]]
+        raise JDError(f"Unknown scope: '{scope}'")
+
+    def entries(self, scope: str | None = None) -> list[JDEntry]:
+        """Return entries optionally scoped to an area, category, or ID. Fails on unknown scope."""
+        all_entries = list(self._entries.values())
+        if not scope:
+            return all_entries
+        norm = scope.strip()
+        if norm in self._areas:
+            return [e for e in all_entries if e.area_range == norm]
+        _, cat_prefix = _normalize_cat_key(norm)
+        if cat_prefix in self._categories:
+            return [e for e in all_entries if e.cat_prefix == cat_prefix]
+        if norm in self._entries:
+            return [self._entries[norm]]
+        raise JDError(f"Unknown scope: '{scope}'")
+
+    def get(self, jd_id: str) -> JDEntry | None:
+        raw = jd_id.strip()
+        if raw in self._entries:
+            return self._entries[raw]
+        _, cat_prefix = _normalize_cat_key(raw)
+        return self._entries.get(cat_prefix)
+
+    def get_area(self, area_range: str) -> AreaRecord | None:
+        return self._areas.get(area_range.strip())
+
+    def get_category(self, category: str) -> CategoryRecord | None:
+        _, cat_prefix = _normalize_cat_key(category)
+        return self._categories.get(cat_prefix)
+
+    def search(self, query: str, *, limit: int = 20) -> list[JDEntry]:
+        if limit < 1:
+            raise JDUsageError("--limit must be >= 1")
+        q = query.strip().lower()
+        if not q:
+            raise JDUsageError("Search query cannot be empty")
+        tokens = [t for t in re.split(r"[\s/_-]+", q) if t]
+        scored: list[tuple[int, str, JDEntry]] = []
+
+        for entry in self._entries.values():
+            id_low = entry.jd_id.lower()
+            name_low = entry.name.lower()
+            cat_low = entry.cat_name.lower()
+            area_low = entry.area_name.lower()
+            combined = f"{id_low} {name_low} {cat_low} {area_low}"
+
+            score = 0
+            if q == id_low:
+                score += 100
+            elif id_low.startswith(q):
+                score += 80
+            if q == name_low:
+                score += 90
+            elif q in name_low:
+                score += 55
+            if q in cat_low:
+                score += 35
+            if q in area_low:
+                score += 15
+            if tokens and all(t in combined for t in tokens):
+                score += 25 + sum(10 for t in tokens if re.search(r"\b" + re.escape(t) + r"\b", combined))
+
+            if score > 0:
+                scored.append((score, entry.jd_id, entry))
+
+        scored.sort(key=lambda item: (-item[0], item[1]))
+        return [item[2] for item in scored[:limit]]
+
+    def resolve_path(self, target: str, *, root: Path | None = None) -> Path:
+        """Resolve filesystem path under ``root`` for an area, category, or leaf ID."""
+        raw = target.strip()
+        base = Path(root) if root is not None else self.root
+
+        if raw in self._areas:
+            area = self._areas[raw]
+            return _find_dir_by_prefix(base, area.area_range) or (
+                base / _format_dir_name(area.area_range, area.name, self.separator)
+            )
+
+        cat = self.get_category(raw)
+        if cat is not None:
+            area_dir = self.resolve_path(cat.area_range, root=base)
+            found = _find_dir_by_prefix(area_dir, cat.cat_prefix)
+            if found is None and cat.cat_num != cat.cat_prefix and cat.cat_num not in self._categories:
+                found = _find_dir_by_prefix(area_dir, cat.cat_num)
+            return found or (area_dir / _format_dir_name(cat.cat_prefix, cat.name, self.separator))
+
+        entry = self.get(raw)
+        if entry is None:
+            raise JDError(f"Unknown JD target: '{target}'")
+
+        cat_dir = self.resolve_path(entry.cat_prefix, root=base)
+        if entry.is_category_only:
+            return cat_dir
+
+        return _find_dir_by_prefix(cat_dir, entry.jd_id) or (
+            cat_dir / _format_dir_name(entry.jd_id, entry.name, self.separator)
+        )
+
+    def _find_category_node(self, category: str) -> tuple[CategoryRecord, CommentedMap]:
+        cat_rec = self.get_category(category)
+        if cat_rec is None:
+            raise JDError(f"Unknown category: '{category}'")
+        return cat_rec, self._data["areas"][cat_rec.area_range]["categories"][cat_rec.raw_key]
+
+    def next_slot(self, scope: str) -> str:
+        """Return the lowest unused category in an area (``12``) or ID in a category (``11.03``)."""
+        raw = scope.strip()
+        if raw in self._areas:
+            m = AREA_RE.match(raw)
+            if not m:
+                raise JDError(f"Area '{raw}' is not a numeric NN-NN range")
+            lo, hi = int(m.group(1)), int(m.group(2))
+            cats_map = self._data["areas"][raw].get("categories") or {}
+            used = {int(_normalize_cat_key(k)[0]) for k in cats_map.keys() if _normalize_cat_key(k)[0].isdigit()}
+            slot = next((n for n in range(lo, hi + 1) if n not in used), None)
+            if slot is None:
+                raise JDError(f"Area '{raw}' has no free category numbers")
+            return f"{slot:02d}"
+
+        cat_rec, cat_node = self._find_category_node(raw)
+        ids_map = cat_node.get("ids") or {}
+        used = {int(str(k)) for k in ids_map.keys() if str(k).isdigit()}
+        for slot in range(1, 100):
+            if slot not in used:
+                return f"{cat_rec.cat_prefix}.{slot:02d}"
+        raise JDError(f"Category '{cat_rec.cat_prefix}' has no free IDs (01-99 all used)")
+
+    # --- Mutations ---
+
+    def save(self, *, backup: bool = False) -> None:
+        """Atomically persist the taxonomy YAML, preserving comments."""
+        if self.index_path is None:
+            raise JDError("Cannot write to an in-memory/stdin taxonomy")
+        if backup and self.index_path.exists():
+            shutil.copy2(self.index_path, self.index_path.with_suffix(self.index_path.suffix + ".bak"))
+        tmp = self.index_path.with_suffix(self.index_path.suffix + ".tmp")
+        with tmp.open("w", encoding="utf-8") as fh:
+            self._yaml.dump(self._data, fh)
+        tmp.replace(self.index_path)
+
+    def add_area(
+        self,
+        area_range: str,
+        name: str,
+        *,
+        dry_run: bool = False,
+        backup: bool = False,
+    ) -> AreaRecord:
+        raw_range = area_range.strip()
+        m = AREA_RE.match(raw_range)
+        if not m or int(m.group(1)) > int(m.group(2)):
+            raise JDUsageError(f"Invalid area range '{area_range}' (expected NN-NN, e.g. 30-39)")
+        clean_name = name.strip()
+        if not clean_name:
+            raise JDUsageError("Area name cannot be empty")
+        if raw_range in self._areas:
+            raise JDError(f"Area '{raw_range}' already exists")
+
+        if not dry_run:
+            if self._data.get("areas") is None:
+                self._data["areas"] = CommentedMap()
+            area_map = CommentedMap()
+            area_map["name"] = clean_name
+            area_map["categories"] = CommentedMap()
+            self._data["areas"][raw_range] = area_map
+            self.save(backup=backup)
+            self._rebuild_views()
+            return self._areas[raw_range]
+
+        return AreaRecord(area_range=raw_range, name=clean_name)
+
+    def add(
+        self,
+        parent: str,
+        name: str,
+        *,
+        explicit_id: str | None = None,
+        dry_run: bool = False,
+        backup: bool = False,
+    ) -> CategoryRecord | JDEntry:
+        """Add a category when ``parent`` is an area, or a leaf ID when ``parent`` is a category."""
+        clean_name = name.strip()
+        if not clean_name:
+            raise JDUsageError("Name cannot be empty")
+        raw_parent = parent.strip()
+        if raw_parent in self._areas:
+            return self._add_category(raw_parent, clean_name, explicit_num=explicit_id, dry_run=dry_run, backup=backup)
+        if self.get_category(raw_parent) is not None:
+            return self._add_id(raw_parent, clean_name, explicit_id=explicit_id, dry_run=dry_run, backup=backup)
+        raise JDError(f"Unknown parent area or category: '{parent}'")
+
+    def _add_category(
+        self,
+        area_range: str,
+        clean_name: str,
+        *,
+        explicit_num: str | None = None,
+        dry_run: bool = False,
+        backup: bool = False,
+    ) -> CategoryRecord:
+        area_node = self._data["areas"][area_range]
+        existing_cats = area_node.get("categories") or {}
+
+        m = AREA_RE.match(area_range)
+        if not m:
+            raise JDError(f"Area '{area_range}' is not a numeric NN-NN range")
+        lo, hi = int(m.group(1)), int(m.group(2))
+
+        if explicit_num is not None:
+            cat_num, cat_prefix = _normalize_cat_key(explicit_num)
+            if not cat_num.isdigit():
+                raise JDUsageError(f"Invalid category number '{explicit_num}'")
+            num_int = int(cat_num)
+            if not (lo <= num_int <= hi):
+                raise JDUsageError(f"Category '{explicit_num}' is outside area '{area_range}'")
+            if cat_prefix in self._categories:
+                raise JDError(f"Category '{cat_prefix}' already exists")
+            new_key: Any = (
+                cat_prefix
+                if "." in cat_prefix
+                else (cat_num if any(isinstance(k, str) for k in existing_cats.keys()) else num_int)
+            )
+        else:
+            cat_num = self.next_slot(area_range)
+            cat_prefix = cat_num
+            new_key = cat_num if any(isinstance(k, str) for k in existing_cats.keys()) else int(cat_num)
+
+        if not dry_run:
+            cats_map = area_node.get("categories")
+            if cats_map is None:
+                cats_map = CommentedMap()
+                area_node["categories"] = cats_map
+            entry_map = CommentedMap()
+            entry_map["name"] = clean_name
+            cats_map[new_key] = entry_map
+            self.save(backup=backup)
+            self._rebuild_views()
+            rec = self.get_category(cat_prefix)
+            assert rec is not None
+            return rec
+
+        return CategoryRecord(
+            area_range=area_range,
+            area_name=self._areas[area_range].name,
+            raw_key=new_key,
+            cat_num=cat_num,
+            cat_prefix=cat_prefix,
+            name=clean_name,
+            has_ids=False,
+        )
+
+    def _add_id(
+        self,
+        category: str,
+        clean_name: str,
+        *,
+        explicit_id: str | None = None,
+        dry_run: bool = False,
+        backup: bool = False,
+    ) -> JDEntry:
+        cat_rec, cat_node = self._find_category_node(category)
+        existing_ids = cat_node.get("ids") or {}
+
+        if explicit_id is not None:
+            raw_id = explicit_id.strip()
+            if raw_id.startswith(f"{cat_rec.cat_prefix}."):
+                suffix = raw_id[len(cat_rec.cat_prefix) + 1 :]
+            elif "." not in raw_id:
+                suffix = raw_id
+            else:
+                raise JDUsageError(f"Explicit ID '{explicit_id}' does not belong to category '{cat_rec.cat_prefix}'")
+            if not suffix.isdigit() or not (0 <= int(suffix) <= 99):
+                raise JDUsageError(f"Invalid ID slot '{suffix}' (must be 00-99)")
+            slot_int = int(suffix)
+        else:
+            slot_int = int(self.next_slot(cat_rec.cat_prefix).rsplit(".", 1)[1])
+
+        full_jd = f"{cat_rec.cat_prefix}.{slot_int:02d}"
+        if slot_int in {int(str(k)) for k in existing_ids.keys() if str(k).isdigit()}:
+            raise JDError(f"JD ID '{full_jd}' already exists")
+
+        use_str_keys = any(isinstance(k, str) for k in existing_ids.keys())
+        new_key: Any = f"{slot_int:02d}" if use_str_keys else slot_int
+
+        if not dry_run:
+            ids_map = cat_node.get("ids")
+            if ids_map is None:
+                ids_map = CommentedMap()
+                cat_node["ids"] = ids_map
+            ids_map[new_key] = clean_name
+            self.save(backup=backup)
+            self._rebuild_views()
+            created = self.get(full_jd)
+            assert created is not None
+            return created
+
+        return JDEntry(
+            jd_id=full_jd,
+            name=clean_name,
+            cat_num=cat_rec.cat_num,
+            cat_prefix=cat_rec.cat_prefix,
+            cat_name=cat_rec.name,
+            area_range=cat_rec.area_range,
+            area_name=cat_rec.area_name,
+            is_category_only=False,
+        )
+
+    def rename(
+        self,
+        target: str,
+        new_name: str,
+        *,
+        dry_run: bool = False,
+        backup: bool = False,
+    ) -> AreaRecord | CategoryRecord | JDEntry:
+        clean_name = new_name.strip()
+        if not clean_name:
+            raise JDUsageError("New name cannot be empty")
+        raw = target.strip()
+
+        if raw in self._areas:
+            if not dry_run:
+                self._data["areas"][raw]["name"] = clean_name
+                self.save(backup=backup)
+                self._rebuild_views()
+                return self._areas[raw]
+            return AreaRecord(area_range=raw, name=clean_name)
+
+        cat = self.get_category(raw)
+        if cat is not None:
+            _, cat_node = self._find_category_node(cat.cat_prefix)
+            if not dry_run:
+                cat_node["name"] = clean_name
+                self.save(backup=backup)
+                self._rebuild_views()
+                updated_cat = self.get_category(cat.cat_prefix)
+                assert updated_cat is not None
+                return updated_cat
+            return CategoryRecord(**{**cat.__dict__, "name": clean_name})
+
+        entry = self.get(raw)
+        if entry is None:
+            raise JDError(f"Unknown JD target: '{target}'")
+
+        _, cat_node = self._find_category_node(entry.cat_prefix)
+        slot_str = entry.jd_id.rsplit(".", 1)[1]
+        ids_map = cat_node.get("ids") or {}
+        target_key = next((k for k in ids_map.keys() if str(k).zfill(2) == slot_str), None)
+        if target_key is None:
+            raise JDError(f"Could not locate key for '{target}'")
+
+        if not dry_run:
+            ids_map[target_key] = clean_name
+            self.save(backup=backup)
+            self._rebuild_views()
+            updated = self.get(entry.jd_id)
+            assert updated is not None
+            return updated
+        return JDEntry(**{**entry.__dict__, "name": clean_name})
+
+    def remove(
+        self,
+        target: str,
+        *,
+        force: bool = False,
+        dry_run: bool = False,
+        backup: bool = False,
+    ) -> AreaRecord | CategoryRecord | JDEntry:
+        raw = target.strip()
+
+        if raw in self._areas:
+            area = self._areas[raw]
+            cats = self._data["areas"][raw].get("categories") or {}
+            if cats and not force:
+                raise JDError(f"Area '{raw}' has {len(cats)} categories (pass --force to remove)")
+            if not dry_run:
+                del self._data["areas"][raw]
+                self.save(backup=backup)
+                self._rebuild_views()
+            return area
+
+        cat = self.get_category(raw)
+        if cat is not None:
+            _, cat_node = self._find_category_node(cat.cat_prefix)
+            ids_map = cat_node.get("ids") or {}
+            if ids_map and not force:
+                raise JDError(f"Category '{cat.cat_prefix}' has {len(ids_map)} IDs (pass --force to remove)")
+            if not dry_run:
+                del self._data["areas"][cat.area_range]["categories"][cat.raw_key]
+                self.save(backup=backup)
+                self._rebuild_views()
+            return cat
+
+        entry = self.get(raw)
+        if entry is None:
+            raise JDError(f"Unknown JD target: '{target}'")
+
+        _, cat_node = self._find_category_node(entry.cat_prefix)
+        slot_str = entry.jd_id.rsplit(".", 1)[1]
+        ids_map = cat_node.get("ids") or {}
+        target_key = next((k for k in ids_map.keys() if str(k).zfill(2) == slot_str), None)
+        if target_key is None:
+            raise JDError(f"Could not locate key for '{target}'")
+
+        if not dry_run:
+            del ids_map[target_key]
+            if not ids_map:
+                del cat_node["ids"]
+            self.save(backup=backup)
+            self._rebuild_views()
+        return entry
+
+    # --- Pure rendering ---
+
+    def _scoped_areas(self, scope: str | None) -> list[tuple[AreaRecord, list[CategoryRecord]]]:
+        if not scope:
+            return [(a, self.categories(a.area_range)) for a in self.areas()]
+        raw = scope.strip()
+        if raw in self._areas:
+            return [(self._areas[raw], self.categories(raw))]
+        cat = self.get_category(raw)
+        if cat is not None:
+            return [(self._areas[cat.area_range], [cat])]
+        entry = self.get(raw)
+        if entry is not None:
+            c = self.get_category(entry.cat_prefix)
+            assert c is not None
+            return [(self._areas[entry.area_range], [c])]
+        raise JDError(f"Unknown scope: '{scope}'")
+
+    def render_indented(self, scope: str | None = None) -> str:
+        only_entry = self.get(scope) if scope and scope.strip() not in self._areas and self.get_category(scope) is None else None
+        lines: list[str] = []
+        for area, cats in self._scoped_areas(scope):
+            lines.append(f"{area.area_range} {area.name}")
+            for cat in cats:
+                lines.append(f"  {cat.cat_prefix} {cat.name}")
+                for entry in self.entries(cat.cat_prefix):
+                    if entry.is_category_only:
+                        continue
+                    if only_entry is not None and entry.jd_id != only_entry.jd_id:
+                        continue
+                    lines.append(f"    {entry.jd_id} {entry.name}")
+        return "\n".join(lines) + "\n"
+
+    def render_markdown(self, scope: str | None = None) -> str:
+        only_entry = self.get(scope) if scope and scope.strip() not in self._areas and self.get_category(scope) is None else None
+        lines: list[str] = []
+        for area, cats in self._scoped_areas(scope):
+            lines.append(f"\n# {area.area_range} {area.name}")
+            for cat in cats:
+                if cat.has_ids:
+                    lines.append(f"## {cat.cat_prefix} {cat.name}")
+                    for entry in self.entries(cat.cat_prefix):
+                        if only_entry is not None and entry.jd_id != only_entry.jd_id:
+                            continue
+                        lines.append(f"- {entry.jd_id} {entry.name}")
+                else:
+                    lines.append(f"- {cat.cat_prefix} {cat.name}")
+        return ("\n".join(lines).strip() + "\n") if lines else ""
