@@ -243,9 +243,30 @@ def _parse_id_value(jd_id: str, value: Any) -> tuple[str, str]:
     return str(value).strip(), ""
 
 
+def _find_exact_named_dir(parent: Path, prefix: str, name: str) -> Path | None:
+    """Match an existing subdirectory named ``<prefix><sep><name>`` across space, ``_``, or ``-``."""
+    if not parent.is_dir():
+        return None
+    for sep in (" ", "_", "-"):
+        candidate = parent / _format_dir_name(prefix, name, sep)
+        if candidate.is_dir():
+            return candidate
+    return None
+
+
+def _set_description_after_name(mapping: CommentedMap, desc: str) -> None:
+    if "description" in mapping:
+        mapping["description"] = desc
+        return
+    keys = list(mapping.keys())
+    pos = (keys.index("name") + 1) if "name" in keys else 0
+    mapping.insert(pos, "description", desc)
+
+
 def _new_yaml_rt() -> YAML:
     yaml_rt = YAML()
     yaml_rt.preserve_quotes = True
+    yaml_rt.width = 4096
     yaml_rt.indent(mapping=2, sequence=4, offset=2)
     return yaml_rt
 
@@ -408,6 +429,44 @@ class JDTaxonomy:
         _, cat_prefix = _normalize_cat_key(category)
         return self._categories.get(cat_prefix)
 
+    @staticmethod
+    def _is_word_or_plural_match(token: str, word: str) -> bool:
+        if word == token:
+            return True
+        if len(token) < 3:
+            return False
+        if word in (f"{token}s", f"{token}es"):
+            return True
+        if token.endswith("s") and word == token[:-1]:
+            return True
+        if token.endswith("es") and word == token[:-2]:
+            return True
+        if token.endswith("y") and word == f"{token[:-1]}ies":
+            return True
+        if token.endswith("ies") and len(token) > 3 and word == f"{token[:-3]}y":
+            return True
+        return False
+
+    @classmethod
+    def _field_token_score(
+        cls,
+        token: str,
+        words: list[str],
+        *,
+        exact_w: int,
+        prefix_w: int,
+        sub_w: int,
+    ) -> int:
+        best = 0
+        for w in words:
+            if cls._is_word_or_plural_match(token, w):
+                return exact_w
+            if len(token) >= 3 and w.startswith(token):
+                best = max(best, prefix_w)
+            elif sub_w > 0 and len(token) >= 4 and token in w:
+                best = max(best, sub_w)
+        return best
+
     def search(self, query: str, *, limit: int = 20) -> list[JDEntry]:
         if limit < 1:
             raise JDUsageError("--limit must be >= 1")
@@ -415,16 +474,25 @@ class JDTaxonomy:
         if not q:
             raise JDUsageError("Search query cannot be empty")
         tokens = [t for t in re.split(r"[\s/_-]+", q) if t]
+        phrase_re = re.compile(r"\b" + re.escape(q) + r"(?:s|es)?\b")
         scored: list[tuple[int, str, JDEntry]] = []
 
         for entry in self._entries.values():
             id_low = entry.jd_id.lower()
             name_low = entry.name.lower()
             desc_low = entry.description.lower()
-            cat_low = f"{entry.cat_name} {entry.cat_description}".lower().strip()
-            area_low = f"{entry.area_name} {entry.area_description}".lower().strip()
-            combined = f"{id_low} {name_low} {cat_low} {desc_low} {area_low}"
-            fuzzy_words = [w for w in re.split(r"[^a-z0-9]+", f"{name_low} {cat_low} {desc_low}") if len(w) >= 3]
+            cat_name_low = entry.cat_name.lower()
+            cat_desc_low = entry.cat_description.lower()
+            area_name_low = entry.area_name.lower()
+            area_desc_low = entry.area_description.lower()
+
+            name_words = re.findall(r"[a-z0-9]+", name_low)
+            desc_words = re.findall(r"[a-z0-9]+", desc_low)
+            cat_name_words = re.findall(r"[a-z0-9]+", cat_name_low)
+            cat_desc_words = re.findall(r"[a-z0-9]+", cat_desc_low)
+            area_name_words = re.findall(r"[a-z0-9]+", area_name_low)
+            area_desc_words = re.findall(r"[a-z0-9]+", area_desc_low)
+            fuzzy_words = [w for w in (*name_words, *desc_words, *cat_name_words, *cat_desc_words) if len(w) >= 3]
 
             score = 0
             if q == id_low:
@@ -432,39 +500,27 @@ class JDTaxonomy:
             elif id_low.startswith(q):
                 score += 90
             if q == name_low:
-                score += 100
-            elif q in name_low:
-                score += 60
-            if q in cat_low:
-                score += 40
-            if desc_low and q in desc_low:
+                score += 50
+            if phrase_re.search(name_low):
                 score += 35
-            if q in area_low:
+            if desc_low and phrase_re.search(desc_low):
+                score += 30
+            if phrase_re.search(cat_name_low):
+                score += 20
+            if cat_desc_low and phrase_re.search(cat_desc_low):
                 score += 15
 
             matched_tokens = 0
             for t in tokens:
-                word_re = r"\b" + re.escape(t) + r"\b"
                 t_score = 0
                 if t == id_low or id_low.startswith(t):
-                    t_score = max(t_score, 25)
-                if re.search(word_re, name_low):
-                    t_score = max(t_score, 30)
-                elif t in name_low:
-                    t_score = max(t_score, 18)
-                if re.search(word_re, cat_low):
-                    t_score = max(t_score, 20)
-                elif t in cat_low:
-                    t_score = max(t_score, 12)
-                if desc_low:
-                    if re.search(word_re, desc_low):
-                        t_score = max(t_score, 18)
-                    elif t in desc_low:
-                        t_score = max(t_score, 10)
-                if re.search(word_re, area_low):
-                    t_score = max(t_score, 8)
-                elif t in area_low:
-                    t_score = max(t_score, 4)
+                    t_score = max(t_score, 40)
+                t_score = max(t_score, self._field_token_score(t, name_words, exact_w=70, prefix_w=18, sub_w=6))
+                t_score = max(t_score, self._field_token_score(t, desc_words, exact_w=55, prefix_w=14, sub_w=4))
+                t_score = max(t_score, self._field_token_score(t, cat_name_words, exact_w=42, prefix_w=12, sub_w=3))
+                t_score = max(t_score, self._field_token_score(t, cat_desc_words, exact_w=30, prefix_w=8, sub_w=2))
+                t_score = max(t_score, self._field_token_score(t, area_name_words, exact_w=14, prefix_w=4, sub_w=0))
+                t_score = max(t_score, self._field_token_score(t, area_desc_words, exact_w=10, prefix_w=3, sub_w=0))
 
                 if t_score > 0:
                     score += t_score
@@ -499,6 +555,8 @@ class JDTaxonomy:
         if cat is not None:
             area_dir = self.resolve_path(cat.area_range, root=base)
             found = _find_dir_by_prefix(area_dir, cat.cat_prefix)
+            if found is None and cat.cat_num != cat.cat_prefix:
+                found = _find_exact_named_dir(area_dir, cat.cat_num, cat.name)
             if found is None and cat.cat_num != cat.cat_prefix and cat.cat_num not in self._categories:
                 found = _find_dir_by_prefix(area_dir, cat.cat_num)
             return found or (area_dir / _format_dir_name(cat.cat_prefix, cat.name, self.separator))
@@ -511,9 +569,11 @@ class JDTaxonomy:
         if entry.is_category_only:
             return cat_dir
 
-        return _find_dir_by_prefix(cat_dir, entry.jd_id) or (
-            cat_dir / _format_dir_name(entry.jd_id, entry.name, self.separator)
-        )
+        found = _find_dir_by_prefix(cat_dir, entry.jd_id)
+        if found is None and entry.cat_num != entry.cat_prefix:
+            slot = entry.jd_id.rsplit(".", 1)[1]
+            found = _find_dir_by_prefix(cat_dir, f"{entry.cat_num}.{slot}")
+        return found or (cat_dir / _format_dir_name(entry.jd_id, entry.name, self.separator))
 
     def _find_category_node(self, category: str) -> tuple[CategoryRecord, CommentedMap]:
         cat_rec = self.get_category(category)
@@ -761,22 +821,22 @@ class JDTaxonomy:
             area_description=cat_rec.area_description,
         )
 
-    def rename(
+    def edit(
         self,
         target: str,
-        new_name: str | None = None,
         *,
+        name: str | None = None,
         description: str | None = None,
         dry_run: bool = False,
         backup: bool = False,
     ) -> AreaRecord | CategoryRecord | JDEntry:
-        if new_name is None and description is None:
-            raise JDUsageError("Provide a new name, --desc, or both")
+        if name is None and description is None:
+            raise JDUsageError("Provide --name, --desc, or both")
         clean_name: str | None = None
-        if new_name is not None:
-            clean_name = new_name.strip()
+        if name is not None:
+            clean_name = name.strip()
             if not clean_name:
-                raise JDUsageError("New name cannot be empty")
+                raise JDUsageError("Name cannot be empty")
         clean_desc: str | None = description.strip() if description is not None else None
         raw = target.strip()
 
@@ -789,7 +849,7 @@ class JDTaxonomy:
                 node["name"] = final_name
                 if clean_desc is not None:
                     if clean_desc:
-                        node["description"] = clean_desc
+                        _set_description_after_name(node, clean_desc)
                     else:
                         node.pop("description", None)
                 self.save(backup=backup)
@@ -806,7 +866,7 @@ class JDTaxonomy:
                 cat_node["name"] = final_name
                 if clean_desc is not None:
                     if clean_desc:
-                        cat_node["description"] = clean_desc
+                        _set_description_after_name(cat_node, clean_desc)
                     else:
                         cat_node.pop("description", None)
                 self.save(backup=backup)
@@ -834,7 +894,7 @@ class JDTaxonomy:
                 existing = ids_map[target_key]
                 if isinstance(existing, dict):
                     existing["name"] = final_name
-                    existing["description"] = final_desc
+                    _set_description_after_name(existing, final_desc)
                 else:
                     val = CommentedMap()
                     val["name"] = final_name

@@ -92,10 +92,10 @@ def test_add_rename_remove_preserve_comments_and_dry_run_is_pure(tmp_path: Path)
     with pytest.raises(JDUsageError, match="Invalid ID slot"):
         tax.add("11", "bad", explicit_id="nope")
 
-    # Rename leaf, category, and area
-    assert tax.rename("11.09", "annual taxes").name == "annual taxes"
-    assert tax.rename("31", "old files").name == "old files"
-    assert tax.rename("30-39", "cold storage").name == "cold storage"
+    # Edit leaf, category, and area
+    assert tax.edit("11.09", name="annual taxes").name == "annual taxes"
+    assert tax.edit("31", name="old files").name == "old files"
+    assert tax.edit("30-39", name="cold storage").name == "cold storage"
 
     # Remove non-empty category fails without --force
     with pytest.raises(JDError, match="--force"):
@@ -115,15 +115,17 @@ def test_add_rename_remove_preserve_comments_and_dry_run_is_pure(tmp_path: Path)
     assert not idx.with_suffix(".yaml.bak").exists()
 
 
-def test_resolve_path_handles_space_underscore_dash_and_separator(tmp_path: Path) -> None:
+def test_resolve_path_handles_space_underscore_dash_separator_and_suffixed_disk_layout(tmp_path: Path) -> None:
     idx = write_sample_index(tmp_path)
     root = tmp_path / "vault"
     (root / "10-19 Finance/11 Banking").mkdir(parents=True)
-    (root / "20-29_projects/21.web_website").mkdir(parents=True)
+    # Disk uses <cat_num>_<name>/<cat_num>.<slot>_<name> even when YAML key is suffixed (21.web)
+    (root / "20-29_projects/21_other").mkdir(parents=True)
+    (root / "20-29_projects/21_website/21.01_design").mkdir(parents=True)
 
     tax_space = JDTaxonomy.load(idx, root=root, separator=" ")
     assert tax_space.resolve_path("11.01") == root / "10-19 Finance/11 Banking/11.01 checking"
-    assert tax_space.resolve_path("21.web.01") == root / "20-29_projects/21.web_website/21.web.01 design"
+    assert tax_space.resolve_path("21.web.01") == root / "20-29_projects/21_website/21.01_design"
 
     tax_under = JDTaxonomy.load(idx, root=root, separator="_")
     assert tax_under.resolve_path("11.01") == root / "10-19 Finance/11 Banking/11.01_checking"
@@ -158,11 +160,27 @@ def test_descriptions_roundtrip_and_search_ranking_partial_and_typos(tmp_path: P
     assert tax.search("etfs")[0].jd_id == created.jd_id
 
     # Update description without renaming, then clear description back to scalar
-    updated = tax.rename("11.01", description="direct deposit, monthly statements")
+    updated = tax.edit("11.01", description="direct deposit, monthly statements")
     assert updated.name == "checking"
     assert updated.description == "direct deposit, monthly statements"
     assert tax.search("direct deposit")[0].jd_id == "11.01"
 
-    cleared = tax.rename("11.01", description="")
+    # Category description is inserted right after name (before ids) on one unwrapped line
+    long_desc = "checking, savings, wire transfers, account statements, routing numbers, monthly balances"
+    tax.edit("11", description=long_desc)
+    saved = idx.read_text(encoding="utf-8")
+    assert f"name: banking\n        description: {long_desc}\n        ids:" in saved
+
+    # Whole-word/plural match in description beats word-prefix/mid-word substring matches
+    tax.add("20-29", "career")
+    tax.add("11", "mastercard")
+    tax.add("20-29", "automotive", description="cars, vehicles, maintenance")
+    assert tax.search("car")[0].name == "automotive"
+
+    # Entry description outranks parent category description
+    tax.edit("11.02", description="wire transfers, international routing")
+    assert tax.search("wire")[0].jd_id == "11.02"
+
+    cleared = tax.edit("11.01", description="")
     assert cleared.description == ""
     assert "1: checking\n" in idx.read_text(encoding="utf-8")

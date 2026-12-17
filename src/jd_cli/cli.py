@@ -147,12 +147,12 @@ def build_parser() -> argparse.ArgumentParser:
     p_add.add_argument("--dry-run", action="store_true", help="Preview without writing")
     p_add.add_argument("--backup", action="store_true", help="Write a .bak copy before saving")
 
-    p_ren = sub.add_parser("rename", parents=[common], help="Rename or update description of an area, category, or ID")
-    p_ren.add_argument("target", type=str, help="Area, category, or ID")
-    p_ren.add_argument("new_name", nargs="?", default=None, help="New descriptive name (optional when --desc is set)")
-    p_ren.add_argument("--desc", "--description", dest="description", default=None, help="Set or clear (\"\") description")
-    p_ren.add_argument("--dry-run", action="store_true", help="Preview without writing")
-    p_ren.add_argument("--backup", action="store_true", help="Write a .bak copy before saving")
+    p_edit = sub.add_parser("edit", parents=[common], help="Update name and/or description of an area, category, or ID")
+    p_edit.add_argument("target", type=str, help="Area, category, or ID")
+    p_edit.add_argument("--name", dest="new_name", default=None, help="New descriptive name")
+    p_edit.add_argument("--desc", "--description", dest="description", default=None, help="Set or clear (\"\") description")
+    p_edit.add_argument("--dry-run", action="store_true", help="Preview without writing")
+    p_edit.add_argument("--backup", action="store_true", help="Write a .bak copy before saving")
 
     p_rm = sub.add_parser("rm", parents=[common], help="Remove an area, category, or ID")
     p_rm.add_argument("target", type=str, help="Area, category, or ID")
@@ -303,16 +303,16 @@ def _cmd_add(args: argparse.Namespace, tax: JDTaxonomy, *, mode: str, quiet: boo
     return _emit_text(_record_id(created), quiet=quiet)
 
 
-def _cmd_rename(args: argparse.Namespace, tax: JDTaxonomy, *, mode: str, quiet: bool) -> int:
-    updated = tax.rename(
+def _cmd_edit(args: argparse.Namespace, tax: JDTaxonomy, *, mode: str, quiet: bool) -> int:
+    updated = tax.edit(
         args.target,
-        args.new_name,
+        name=args.new_name,
         description=args.description,
         dry_run=args.dry_run,
         backup=args.backup,
     )
     if mode == "json":
-        return _emit_json({"renamed": updated.to_dict(), "dry_run": args.dry_run}, quiet=quiet)
+        return _emit_json({"updated": updated.to_dict(), "dry_run": args.dry_run}, quiet=quiet)
     rec_id = _record_id(updated)
     if mode == "plain":
         return _emit_text(f"{rec_id}\t{updated.name}\t{updated.description}", quiet=quiet)
@@ -343,7 +343,7 @@ def main(argv: list[str] | None = None) -> None:
             "path": _cmd_path,
             "next": _cmd_next,
             "add": _cmd_add,
-            "rename": _cmd_rename,
+            "edit": _cmd_edit,
             "rm": _cmd_rm,
         }
         code = handlers[args.command](args, tax, mode=mode, quiet=quiet)

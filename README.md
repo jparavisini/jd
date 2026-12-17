@@ -8,7 +8,7 @@ Includes a portable [Agent Skill](https://agentskills.io/) at `skills/johnny-dec
 
 ## Design
 
-- **7 composable commands:** `ls`, `search`, `path`, `next`, `add`, `rename`, `rm`.
+- **7 composable commands:** `ls`, `search`, `path`, `next`, `add`, `edit`, `rm`.
 - **Unix pipes by default:** Human tables on a TTY, tab-delimited or bare IDs/paths when piped (`--plain`), structured `--json` for tools, `-q` for exit-code checks, errors always on `stderr`.
 - **Exit codes:** `0` success, `1` runtime/state error (missing index, unknown ID, duplicate slot), `2` usage/argument error.
 - **Comment-preserving atomic writes:** Uses `ruamel.yaml` and atomic temp-file replacement; pass `--backup` to keep a `.bak` copy.
@@ -74,8 +74,8 @@ jd next 11
 jd add --area 30-39 "archive" --desc "retired projects and records"
 jd add 10-19 "taxes"
 jd add 11 "statements" --id 11.05 --desc "monthly PDFs, 1099-INT" --dry-run
-jd rename 11.01 "checking statements" --desc "primary checking account"
-jd rename 11.02 --desc "high-yield savings and CDs"
+jd edit 11.01 --name "checking statements" --desc "primary checking account"
+jd edit 11.02 --desc "high-yield savings and CDs"
 jd rm 11.05
 ```
 

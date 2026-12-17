@@ -121,8 +121,8 @@ def test_full_json_crud_cycle(tmp_path: Path, capsys) -> None:
     code, out, _ = _run_cli(["next", "30-39", "--json", "--index", str(idx)], capsys)
     assert code == 0 and json.loads(out)["next"] == "30"
 
-    code, out, _ = _run_cli(["rename", "30-39", "cold storage", "--json", "--index", str(idx)], capsys)
-    assert code == 0 and json.loads(out)["renamed"]["name"] == "cold storage"
+    code, out, _ = _run_cli(["edit", "30-39", "--name", "cold storage", "--json", "--index", str(idx)], capsys)
+    assert code == 0 and json.loads(out)["updated"]["name"] == "cold storage"
 
     code, out, _ = _run_cli(["rm", "30-39", "--json", "--index", str(idx)], capsys)
     assert code == 0 and json.loads(out)["removed"]["area"] == "30-39"
@@ -143,10 +143,10 @@ def test_cli_description_flags_and_search_output(tmp_path: Path, capsys) -> None
     assert code == 0 and err == ""
     assert f"{added['id']}\tbrokerage\t11\t10-19\tstocks, ETFs, 1099-B" in out
 
-    # Description-only rename works; omitting both name and --desc exits 2
-    code, out, err = _run_cli(["rename", added["id"], "--desc", "long-term equities", "--json", "--index", str(idx)], capsys)
+    # Description-only edit works; omitting both --name and --desc exits 2
+    code, out, err = _run_cli(["edit", added["id"], "--desc", "long-term equities", "--json", "--index", str(idx)], capsys)
     assert code == 0 and err == ""
-    assert json.loads(out)["renamed"]["description"] == "long-term equities"
+    assert json.loads(out)["updated"]["description"] == "long-term equities"
 
-    code, out, err = _run_cli(["rename", added["id"], "--index", str(idx)], capsys)
-    assert code == 2 and out == "" and "Provide a new name" in err
+    code, out, err = _run_cli(["edit", added["id"], "--index", str(idx)], capsys)
+    assert code == 2 and out == "" and "Provide --name" in err
