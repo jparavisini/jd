@@ -116,16 +116,22 @@ def test_full_json_crud_cycle(tmp_path: Path, capsys) -> None:
     idx = write_sample_index(tmp_path)
 
     code, out, _ = _run_cli(["add", "--area", "30-39", "archive", "--json", "--index", str(idx)], capsys)
-    assert code == 0 and json.loads(out)["added"]["area"] == "30-39"
+    added_payload = json.loads(out)
+    assert code == 0 and added_payload["added"]["area"] == "30-39"
+    assert added_payload["index"] == str(idx.resolve())
 
     code, out, _ = _run_cli(["next", "30-39", "--json", "--index", str(idx)], capsys)
     assert code == 0 and json.loads(out)["next"] == "30"
 
     code, out, _ = _run_cli(["edit", "30-39", "--name", "cold storage", "--json", "--index", str(idx)], capsys)
-    assert code == 0 and json.loads(out)["updated"]["name"] == "cold storage"
+    edit_payload = json.loads(out)
+    assert code == 0 and edit_payload["updated"]["name"] == "cold storage"
+    assert edit_payload["index"] == str(idx.resolve())
 
     code, out, _ = _run_cli(["rm", "30-39", "--json", "--index", str(idx)], capsys)
-    assert code == 0 and json.loads(out)["removed"]["area"] == "30-39"
+    rm_payload = json.loads(out)
+    assert code == 0 and rm_payload["removed"]["area"] == "30-39"
+    assert rm_payload["index"] == str(idx.resolve())
 
 
 def test_cli_description_flags_and_search_output(tmp_path: Path, capsys) -> None:

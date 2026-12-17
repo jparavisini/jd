@@ -299,7 +299,7 @@ def _cmd_add(args: argparse.Namespace, tax: JDTaxonomy, *, mode: str, quiet: boo
             backup=args.backup,
         )
     if mode == "json":
-        return _emit_json({"added": created.to_dict(), "dry_run": args.dry_run}, quiet=quiet)
+        return _emit_json({"added": created.to_dict(), "index": str(tax.index_path), "dry_run": args.dry_run}, quiet=quiet)
     return _emit_text(_record_id(created), quiet=quiet)
 
 
@@ -312,7 +312,7 @@ def _cmd_edit(args: argparse.Namespace, tax: JDTaxonomy, *, mode: str, quiet: bo
         backup=args.backup,
     )
     if mode == "json":
-        return _emit_json({"updated": updated.to_dict(), "dry_run": args.dry_run}, quiet=quiet)
+        return _emit_json({"updated": updated.to_dict(), "index": str(tax.index_path), "dry_run": args.dry_run}, quiet=quiet)
     rec_id = _record_id(updated)
     if mode == "plain":
         return _emit_text(f"{rec_id}\t{updated.name}\t{updated.description}", quiet=quiet)
@@ -323,7 +323,7 @@ def _cmd_edit(args: argparse.Namespace, tax: JDTaxonomy, *, mode: str, quiet: bo
 def _cmd_rm(args: argparse.Namespace, tax: JDTaxonomy, *, mode: str, quiet: bool) -> int:
     removed = tax.remove(args.target, force=args.force, dry_run=args.dry_run, backup=args.backup)
     if mode == "json":
-        return _emit_json({"removed": removed.to_dict(), "dry_run": args.dry_run}, quiet=quiet)
+        return _emit_json({"removed": removed.to_dict(), "index": str(tax.index_path), "dry_run": args.dry_run}, quiet=quiet)
     return _emit_text(_record_id(removed), quiet=quiet)
 
 
