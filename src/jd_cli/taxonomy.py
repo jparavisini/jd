@@ -1,7 +1,8 @@
-"""Generic Johnny.Decimal taxonomy engine backed by a configurable YAML file.
+"""Generic Johnny.Decimal taxonomy engine backed by configurable YAML files.
 
-Owns config/index discovery, comment-preserving YAML reads/writes, querying,
-ID allocation, mutations, path resolution, and pure text rendering.
+Owns single- and multi-system (``SYS.AC.ID``) config discovery, comment-preserving
+YAML reads/writes, querying, weighted search, slot allocation, mutations, path
+resolution, and pure text rendering.
 """
 
 from __future__ import annotations
@@ -18,6 +19,7 @@ from ruamel.yaml import YAML
 from ruamel.yaml.comments import CommentedMap
 
 AREA_RE = re.compile(r"^(\d{2})-(\d{2})$")
+SYS_RE = re.compile(r"^[A-Z][0-9]{2}$")
 DEFAULT_INDEX_NAMES = (".jd.yaml", "jd.yaml", "index.yaml")
 
 
@@ -34,6 +36,8 @@ class JDConfig:
     index: Path | None
     root: Path | None
     separator: str = " "
+    system: str = ""
+    name: str = ""
 
 
 def _xdg_config_path() -> Path:
@@ -79,53 +83,246 @@ def _validate_separator(sep: str) -> str:
     return sep
 
 
-def resolve_config(
+def validate_system_id(sys_id: str) -> str:
+    norm = sys_id.strip().upper()
+    if not SYS_RE.match(norm):
+        raise JDUsageError(f"Invalid system ID '{sys_id}' (expected [A-Z][0-9][0-9], e.g. H01, W01)")
+    return norm
+
+
+def split_system_prefix(target: str) -> tuple[str | None, str]:
+    """Split an optional ``SYS.`` prefix (e.g. ``W01.11.01`` -> ``('W01', '11.01')``)."""
+    raw = target.strip()
+    if not raw:
+        return None, ""
+    if SYS_RE.match(raw.upper()):
+        return raw.upper(), ""
+    if "." in raw:
+        head, rest = raw.split(".", 1)
+        if SYS_RE.match(head.upper()):
+            return head.upper(), rest
+    return None, raw
+
+
+def _qualify(system: str, local_id: str) -> str:
+    return f"{system}.{local_id}" if system else local_id
+
+
+class JDRegistry:
+    """Routes single- and multi-system (``SYS.AC.ID``) operations to ``JDTaxonomy`` instances."""
+
+    def __init__(
+        self,
+        systems: dict[str, JDConfig],
+        *,
+        active_key: str,
+        stdin_text: str | None = None,
+    ) -> None:
+        self.systems = systems
+        self.active_key = active_key
+        self._stdin_text = stdin_text
+        self._loaded: dict[str, JDTaxonomy] = {}
+
+    def system_configs(self) -> list[JDConfig]:
+        return list(self.systems.values())
+
+    def get_taxonomy(self, key: str | None = None) -> JDTaxonomy:
+        target_key = self.active_key if key is None else validate_system_id(key)
+        if target_key not in self.systems:
+            if key is not None and len(self.systems) == 1:
+                only = self._load_key(self.active_key)
+                if only.system == target_key:
+                    return only
+            raise JDError(f"Unknown system: '{target_key}'")
+        return self._load_key(target_key)
+
+    def _load_key(self, key: str) -> JDTaxonomy:
+        if key in self._loaded:
+            return self._loaded[key]
+        cfg = self.systems[key]
+        if self._stdin_text is not None:
+            tax = JDTaxonomy.loads(
+                self._stdin_text,
+                root=cfg.root,
+                separator=cfg.separator,
+                system_override=cfg.system or None,
+            )
+        else:
+            if cfg.index is None:
+                raise JDError(
+                    "No Johnny.Decimal index found (set --index, $JD_INDEX, ~/.config/jd/config.yaml, "
+                    "or place jd.yaml/index.yaml in this directory)"
+                )
+            tax = JDTaxonomy.load(
+                cfg.index,
+                root=cfg.root,
+                separator=cfg.separator,
+                system_override=cfg.system or None,
+            )
+        self._loaded[key] = tax
+        return tax
+
+    def all_taxonomies(self) -> list[JDTaxonomy]:
+        return [self._load_key(k) for k in self.systems.keys()]
+
+    def route(self, target: str, *, explicit_system: str | None = None) -> tuple[JDTaxonomy, str]:
+        """Resolve ``(taxonomy, local_target)`` from an optional ``SYS.`` prefix or ``--system``."""
+        prefix_sys, local = split_system_prefix(target)
+        norm_explicit = validate_system_id(explicit_system) if explicit_system else None
+        if prefix_sys and norm_explicit and prefix_sys != norm_explicit:
+            raise JDUsageError(f"Target '{target}' conflicts with --system {norm_explicit}")
+        chosen = prefix_sys or norm_explicit
+        tax = self.get_taxonomy(chosen)
+        return tax, local
+
+    def search_all(self, query: str, *, limit: int = 20) -> list[JDEntry]:
+        if limit < 1:
+            raise JDUsageError("--limit must be >= 1")
+        if not query.strip():
+            raise JDUsageError("Search query cannot be empty")
+        combined: list[tuple[int, str, JDEntry]] = []
+        for tax in self.all_taxonomies():
+            combined.extend(tax.search_scored(query))
+        combined.sort(key=lambda item: (-item[0], item[1]))
+        return [item[2] for item in combined[:limit]]
+
+
+def resolve_registry(
     *,
     config_path: Path | None = None,
     index_override: str | Path | None = None,
     root_override: Path | None = None,
     separator_override: str | None = None,
+    system_override: str | None = None,
     cwd: Path | None = None,
-) -> JDConfig:
-    """Resolve ``(index, root, separator)`` from flags, env, XDG config, or upward walk.
-
-    When ``root`` is set without ``index``, checks only inside that root.
-    """
+    stdin_text: str | None = None,
+) -> JDRegistry:
+    """Resolve a single- or multi-system registry from flags, env, XDG config, or upward walk."""
     explicit_cfg = config_path or (Path(os.environ["JD_CONFIG"]) if os.environ.get("JD_CONFIG") else None)
     cfg_file = (explicit_cfg or _xdg_config_path()).expanduser()
     if explicit_cfg is not None and not cfg_file.exists():
         raise JDError(f"Config file not found: {cfg_file}")
     raw = _read_yaml_dict(cfg_file)
 
-    raw_sep = (
-        separator_override
-        if separator_override is not None
-        else os.environ.get("JD_SEPARATOR")
-        if "JD_SEPARATOR" in os.environ
-        else raw.get("separator", " ")
+    default_sep = _validate_separator(
+        str(
+            separator_override
+            if separator_override is not None
+            else os.environ.get("JD_SEPARATOR")
+            if "JD_SEPARATOR" in os.environ
+            else raw.get("separator", " ")
+        )
     )
-    separator = _validate_separator(str(raw_sep))
+    raw_sys_override = system_override or os.environ.get("JD_SYSTEM")
+    norm_sys_override = validate_system_id(raw_sys_override) if raw_sys_override else None
 
-    raw_index = index_override or os.environ.get("JD_INDEX") or raw.get("index")
-    raw_root = root_override or os.environ.get("JD_ROOT") or raw.get("root")
+    raw_index = index_override or os.environ.get("JD_INDEX")
+    raw_root = root_override or os.environ.get("JD_ROOT")
+    base_cwd = (cwd or Path.cwd()).resolve()
 
-    if str(raw_index) == "-":
-        resolved_root = Path(raw_root).expanduser().resolve() if raw_root else (cwd or Path.cwd()).resolve()
-        return JDConfig(index=None, root=resolved_root, separator=separator)
+    # 1. Explicit --index / $JD_INDEX always targets that single taxonomy
+    if raw_index is not None:
+        if str(raw_index) == "-":
+            root_dir = Path(raw_root).expanduser().resolve() if raw_root else base_cwd
+            cfg = JDConfig(index=None, root=root_dir, separator=default_sep, system=norm_sys_override or "")
+            key = norm_sys_override or ""
+            return JDRegistry({key: cfg}, active_key=key, stdin_text=stdin_text)
+        idx_path = Path(raw_index).expanduser().resolve()
+        root_dir = Path(raw_root).expanduser().resolve() if raw_root else idx_path.parent
+        cfg = JDConfig(index=idx_path, root=root_dir, separator=default_sep, system=norm_sys_override or "")
+        key = norm_sys_override or ""
+        return JDRegistry({key: cfg}, active_key=key)
 
-    index_path: Path | None = Path(raw_index).expanduser().resolve() if raw_index else None
-    root_dir: Path | None = Path(raw_root).expanduser().resolve() if raw_root else None
+    # 2. Multi-system config (systems: {H01: {...}, W01: {...}})
+    raw_systems = raw.get("systems")
+    if isinstance(raw_systems, dict) and raw_systems and raw_root is None:
+        systems: dict[str, JDConfig] = {}
+        for sys_key, entry in raw_systems.items():
+            if not isinstance(entry, dict):
+                raise JDError(f"Malformed system '{sys_key}' in {cfg_file}: expected a mapping")
+            norm_key = validate_system_id(str(sys_key))
+            sep = _validate_separator(
+                str(separator_override if separator_override is not None else entry.get("separator", default_sep))
+            )
+            e_root = Path(entry["root"]).expanduser().resolve() if entry.get("root") else None
+            e_index = Path(entry["index"]).expanduser().resolve() if entry.get("index") else None
+            if e_index is None and e_root is not None:
+                e_index = _find_index_in_dir(e_root)
+            if e_root is None and e_index is not None:
+                e_root = e_index.parent
+            systems[norm_key] = JDConfig(
+                index=e_index,
+                root=e_root,
+                separator=sep,
+                system=norm_key,
+                name=str(entry.get("name") or "").strip(),
+            )
+
+        if norm_sys_override is not None:
+            if norm_sys_override not in systems:
+                raise JDError(f"Unknown system: '{norm_sys_override}'")
+            active = norm_sys_override
+        else:
+            # Prefer deepest configured system root containing cwd
+            cwd_matches = [
+                (len(c.root.parts), k)
+                for k, c in systems.items()
+                if c.root is not None and (base_cwd == c.root or c.root in base_cwd.parents)
+            ]
+            if cwd_matches:
+                cwd_matches.sort(reverse=True)
+                active = cwd_matches[0][1]
+            elif raw.get("default"):
+                active = validate_system_id(str(raw["default"]))
+                if active not in systems:
+                    raise JDError(f"Default system '{active}' not found in systems")
+            else:
+                active = next(iter(systems))
+
+        return JDRegistry(systems, active_key=active)
+
+    # 3. Single-system config, explicit --root, or upward directory walk
+    cfg_index = raw.get("index") if raw_root is None else None
+    cfg_root = raw_root or raw.get("root")
+    index_path: Path | None = Path(cfg_index).expanduser().resolve() if cfg_index else None
+    root_dir = Path(cfg_root).expanduser().resolve() if cfg_root else None
 
     if index_path is None:
         if root_dir is not None:
             index_path = _find_index_in_dir(root_dir)
         else:
-            index_path = _walk_up_for_index((cwd or Path.cwd()).resolve())
+            index_path = _walk_up_for_index(base_cwd)
 
     if root_dir is None and index_path is not None:
         root_dir = index_path.parent
 
-    return JDConfig(index=index_path, root=root_dir, separator=separator)
+    cfg = JDConfig(index=index_path, root=root_dir, separator=default_sep, system=norm_sys_override or "")
+    key = norm_sys_override or ""
+    return JDRegistry({key: cfg}, active_key=key)
+
+
+def resolve_config(
+    *,
+    config_path: Path | None = None,
+    index_override: str | Path | None = None,
+    root_override: Path | None = None,
+    separator_override: str | None = None,
+    system_override: str | None = None,
+    cwd: Path | None = None,
+) -> JDConfig:
+    """Resolve the active ``JDConfig`` (flags, env, XDG config, or upward walk).
+
+    When ``root`` is set without ``index``, checks only inside that root.
+    """
+    reg = resolve_registry(
+        config_path=config_path,
+        index_override=index_override,
+        root_override=root_override,
+        separator_override=separator_override,
+        system_override=system_override,
+        cwd=cwd,
+    )
+    return reg.systems[reg.active_key]
 
 
 def _find_dir_by_prefix(parent: Path, prefix: str) -> Path | None:
@@ -165,84 +362,6 @@ def _format_dir_name(prefix: str, name: str, separator: str) -> str:
     return f"{prefix}{separator}{clean}"
 
 
-@dataclass(frozen=True)
-class AreaRecord:
-    area_range: str
-    name: str
-    description: str = ""
-
-    def to_dict(self) -> dict[str, Any]:
-        return {"area": self.area_range, "name": self.name, "description": self.description}
-
-
-@dataclass(frozen=True)
-class CategoryRecord:
-    area_range: str
-    area_name: str
-    raw_key: Any
-    cat_num: str
-    cat_prefix: str
-    name: str
-    has_ids: bool
-    description: str = ""
-    area_description: str = ""
-
-    def to_dict(self) -> dict[str, Any]:
-        return {
-            "category": self.cat_prefix,
-            "name": self.name,
-            "description": self.description,
-            "area": self.area_range,
-            "area_name": self.area_name,
-            "has_ids": self.has_ids,
-        }
-
-
-@dataclass(frozen=True)
-class JDEntry:
-    """One selectable Johnny.Decimal target (leaf ``XX.YY`` or ID-less category ``XX``)."""
-
-    jd_id: str
-    name: str
-    cat_num: str
-    cat_prefix: str
-    cat_name: str
-    area_range: str
-    area_name: str
-    is_category_only: bool = False
-    description: str = ""
-    cat_description: str = ""
-    area_description: str = ""
-
-    @property
-    def label(self) -> str:
-        return f"{self.jd_id} {self.name}"
-
-    def to_dict(self) -> dict[str, Any]:
-        return {
-            "id": self.jd_id,
-            "name": self.name,
-            "description": self.description,
-            "category": self.cat_prefix,
-            "category_name": self.cat_name,
-            "area": self.area_range,
-            "area_name": self.area_name,
-            "category_only": self.is_category_only,
-        }
-
-
-def _parse_id_value(jd_id: str, value: Any) -> tuple[str, str]:
-    """Parse an ID entry stored either as ``'name'`` or ``{'name': ..., 'description': ...}``."""
-    if isinstance(value, dict):
-        if "name" not in value or not str(value["name"]).strip():
-            raise JDError(f"Malformed ID '{jd_id}': mapping must include a non-empty 'name'")
-        desc = str(value.get("description") or "").strip()
-        return str(value["name"]).strip(), desc
-    if value is None or not str(value).strip():
-        raise JDError(f"Malformed ID '{jd_id}': name cannot be empty")
-    return str(value).strip(), ""
-
-
 def _find_exact_named_dir(parent: Path, prefix: str, name: str) -> Path | None:
     """Match an existing subdirectory named ``<prefix><sep><name>`` across space, ``_``, or ``-``."""
     if not parent.is_dir():
@@ -261,6 +380,106 @@ def _set_description_after_name(mapping: CommentedMap, desc: str) -> None:
     keys = list(mapping.keys())
     pos = (keys.index("name") + 1) if "name" in keys else 0
     mapping.insert(pos, "description", desc)
+
+
+@dataclass(frozen=True)
+class AreaRecord:
+    area_range: str
+    name: str
+    description: str = ""
+    system: str = ""
+
+    @property
+    def qualified_range(self) -> str:
+        return _qualify(self.system, self.area_range)
+
+    def to_dict(self) -> dict[str, Any]:
+        return {
+            "area": self.qualified_range,
+            "name": self.name,
+            "description": self.description,
+            "system": self.system,
+        }
+
+
+@dataclass(frozen=True)
+class CategoryRecord:
+    area_range: str
+    area_name: str
+    raw_key: Any
+    cat_num: str
+    cat_prefix: str
+    name: str
+    has_ids: bool
+    description: str = ""
+    area_description: str = ""
+    system: str = ""
+
+    @property
+    def qualified_prefix(self) -> str:
+        return _qualify(self.system, self.cat_prefix)
+
+    def to_dict(self) -> dict[str, Any]:
+        return {
+            "category": self.qualified_prefix,
+            "name": self.name,
+            "description": self.description,
+            "area": _qualify(self.system, self.area_range),
+            "area_name": self.area_name,
+            "has_ids": self.has_ids,
+            "system": self.system,
+        }
+
+
+@dataclass(frozen=True)
+class JDEntry:
+    """One selectable Johnny.Decimal target (leaf ``XX.YY`` or ID-less category ``XX``)."""
+
+    jd_id: str
+    name: str
+    cat_num: str
+    cat_prefix: str
+    cat_name: str
+    area_range: str
+    area_name: str
+    is_category_only: bool = False
+    description: str = ""
+    cat_description: str = ""
+    area_description: str = ""
+    system: str = ""
+
+    @property
+    def qualified_id(self) -> str:
+        return _qualify(self.system, self.jd_id)
+
+    @property
+    def label(self) -> str:
+        return f"{self.qualified_id} {self.name}"
+
+    def to_dict(self) -> dict[str, Any]:
+        return {
+            "id": self.qualified_id,
+            "name": self.name,
+            "description": self.description,
+            "category": _qualify(self.system, self.cat_prefix),
+            "category_name": self.cat_name,
+            "area": _qualify(self.system, self.area_range),
+            "area_name": self.area_name,
+            "category_only": self.is_category_only,
+            "system": self.system,
+        }
+
+
+def _parse_id_value(jd_id: str, value: Any) -> tuple[str, str]:
+    """Parse an ID entry stored either as ``'name'`` or ``{'name': ..., 'description': ...}``."""
+    if isinstance(value, dict):
+        if "name" not in value or not str(value["name"]).strip():
+            raise JDError(f"Malformed ID '{jd_id}': mapping must include a non-empty 'name'")
+        desc = str(value.get("description") or "").strip()
+        return str(value["name"]).strip(), desc
+    if value is None or not str(value).strip():
+        raise JDError(f"Malformed ID '{jd_id}': name cannot be empty")
+    return str(value).strip(), ""
 
 
 def _new_yaml_rt() -> YAML:
@@ -282,24 +501,41 @@ class JDTaxonomy:
         index_path: Path | None = None,
         root: Path | None = None,
         separator: str = " ",
+        system_override: str | None = None,
     ) -> None:
         self.index_path = Path(index_path) if index_path is not None else None
         self.root = Path(root) if root is not None else (self.index_path.parent if self.index_path else Path.cwd())
         self.separator = _validate_separator(separator)
         self._data = data
         self._yaml = yaml_rt
+
+        raw_sys = data.get("system")
+        yaml_sys = validate_system_id(str(raw_sys)) if raw_sys is not None and str(raw_sys).strip() else ""
+        override_sys = validate_system_id(system_override) if system_override else ""
+        if yaml_sys and override_sys and yaml_sys != override_sys:
+            raise JDError(f"Taxonomy declares system '{yaml_sys}', conflicting with '{override_sys}'")
+        self.system = yaml_sys or override_sys
+        self.system_name = str(data.get("name") or "").strip()
+
         self._areas: dict[str, AreaRecord] = {}
         self._categories: dict[str, CategoryRecord] = {}
         self._entries: dict[str, JDEntry] = {}
         self._rebuild_views()
 
     @classmethod
-    def loads(cls, text: str, *, root: Path | None = None, separator: str = " ") -> JDTaxonomy:
+    def loads(
+        cls,
+        text: str,
+        *,
+        root: Path | None = None,
+        separator: str = " ",
+        system_override: str | None = None,
+    ) -> JDTaxonomy:
         yaml_rt = _new_yaml_rt()
         raw = yaml_rt.load(text)
         if not isinstance(raw, dict) or not isinstance(raw.get("areas"), dict):
             raise JDError("Invalid Johnny.Decimal YAML: missing top-level 'areas' mapping")
-        return cls(raw, yaml_rt, index_path=None, root=root, separator=separator)
+        return cls(raw, yaml_rt, index_path=None, root=root, separator=separator, system_override=system_override)
 
     @classmethod
     def load(
@@ -308,6 +544,7 @@ class JDTaxonomy:
         *,
         root: Path | None = None,
         separator: str = " ",
+        system_override: str | None = None,
     ) -> JDTaxonomy:
         path = Path(index_path).resolve()
         if not path.is_file():
@@ -317,7 +554,22 @@ class JDTaxonomy:
         if not isinstance(raw, dict) or not isinstance(raw.get("areas"), dict):
             raise JDError(f"Invalid Johnny.Decimal YAML at {path}: missing top-level 'areas' mapping")
         resolved_root = Path(root).resolve() if root is not None else path.parent
-        return cls(raw, yaml_rt, index_path=path, root=resolved_root, separator=separator)
+        return cls(
+            raw,
+            yaml_rt,
+            index_path=path,
+            root=resolved_root,
+            separator=separator,
+            system_override=system_override,
+        )
+
+    def _strip_system(self, target: str) -> str:
+        prefix_sys, local = split_system_prefix(target)
+        if prefix_sys:
+            if not self.system or prefix_sys != self.system:
+                raise JDError(f"Target '{target}' does not belong to system '{self.system or '(none)'}'")
+            return local
+        return target.strip()
 
     def _rebuild_views(self) -> None:
         self._areas.clear()
@@ -330,7 +582,12 @@ class JDTaxonomy:
             area_range_s = str(area_range)
             area_name = str(area["name"])
             area_desc = str(area.get("description") or "").strip()
-            self._areas[area_range_s] = AreaRecord(area_range=area_range_s, name=area_name, description=area_desc)
+            self._areas[area_range_s] = AreaRecord(
+                area_range=area_range_s,
+                name=area_name,
+                description=area_desc,
+                system=self.system,
+            )
 
             for cat_key, cat in (area.get("categories") or {}).items():
                 if not isinstance(cat, dict) or "name" not in cat:
@@ -350,6 +607,7 @@ class JDTaxonomy:
                     has_ids=has_ids,
                     description=cat_desc,
                     area_description=area_desc,
+                    system=self.system,
                 )
                 if has_ids:
                     for id_key, id_val in ids_map.items():
@@ -367,6 +625,7 @@ class JDTaxonomy:
                             description=id_desc,
                             cat_description=cat_desc,
                             area_description=area_desc,
+                            system=self.system,
                         )
                 else:
                     self._entries[cat_prefix] = JDEntry(
@@ -381,6 +640,7 @@ class JDTaxonomy:
                         description=cat_desc,
                         cat_description=cat_desc,
                         area_description=area_desc,
+                        system=self.system,
                     )
 
     # --- Queries ---
@@ -392,7 +652,9 @@ class JDTaxonomy:
         cats = list(self._categories.values())
         if not scope:
             return cats
-        norm = scope.strip()
+        norm = self._strip_system(scope)
+        if not norm:
+            return cats
         if norm in self._areas:
             return [c for c in cats if c.area_range == norm]
         _, cat_prefix = _normalize_cat_key(norm)
@@ -401,11 +663,13 @@ class JDTaxonomy:
         raise JDError(f"Unknown scope: '{scope}'")
 
     def entries(self, scope: str | None = None) -> list[JDEntry]:
-        """Return entries optionally scoped to an area, category, or ID. Fails on unknown scope."""
+        """Return entries optionally scoped to a system, area, category, or ID. Fails on unknown scope."""
         all_entries = list(self._entries.values())
         if not scope:
             return all_entries
-        norm = scope.strip()
+        norm = self._strip_system(scope)
+        if not norm:
+            return all_entries
         if norm in self._areas:
             return [e for e in all_entries if e.area_range == norm]
         _, cat_prefix = _normalize_cat_key(norm)
@@ -416,17 +680,28 @@ class JDTaxonomy:
         raise JDError(f"Unknown scope: '{scope}'")
 
     def get(self, jd_id: str) -> JDEntry | None:
-        raw = jd_id.strip()
+        try:
+            raw = self._strip_system(jd_id)
+        except JDError:
+            return None
         if raw in self._entries:
             return self._entries[raw]
         _, cat_prefix = _normalize_cat_key(raw)
         return self._entries.get(cat_prefix)
 
     def get_area(self, area_range: str) -> AreaRecord | None:
-        return self._areas.get(area_range.strip())
+        try:
+            raw = self._strip_system(area_range)
+        except JDError:
+            return None
+        return self._areas.get(raw)
 
     def get_category(self, category: str) -> CategoryRecord | None:
-        _, cat_prefix = _normalize_cat_key(category)
+        try:
+            raw = self._strip_system(category)
+        except JDError:
+            return None
+        _, cat_prefix = _normalize_cat_key(raw)
         return self._categories.get(cat_prefix)
 
     @staticmethod
@@ -467,9 +742,7 @@ class JDTaxonomy:
                 best = max(best, sub_w)
         return best
 
-    def search(self, query: str, *, limit: int = 20) -> list[JDEntry]:
-        if limit < 1:
-            raise JDUsageError("--limit must be >= 1")
+    def search_scored(self, query: str) -> list[tuple[int, str, JDEntry]]:
         q = query.strip().lower()
         if not q:
             raise JDUsageError("Search query cannot be empty")
@@ -479,6 +752,7 @@ class JDTaxonomy:
 
         for entry in self._entries.values():
             id_low = entry.jd_id.lower()
+            qid_low = entry.qualified_id.lower()
             name_low = entry.name.lower()
             desc_low = entry.description.lower()
             cat_name_low = entry.cat_name.lower()
@@ -495,9 +769,9 @@ class JDTaxonomy:
             fuzzy_words = [w for w in (*name_words, *desc_words, *cat_name_words, *cat_desc_words) if len(w) >= 3]
 
             score = 0
-            if q == id_low:
+            if q in (id_low, qid_low):
                 score += 120
-            elif id_low.startswith(q):
+            elif id_low.startswith(q) or qid_low.startswith(q):
                 score += 90
             if q == name_low:
                 score += 50
@@ -513,7 +787,7 @@ class JDTaxonomy:
             matched_tokens = 0
             for t in tokens:
                 t_score = 0
-                if t == id_low or id_low.startswith(t):
+                if t in (id_low, qid_low) or id_low.startswith(t) or qid_low.startswith(t):
                     t_score = max(t_score, 40)
                 t_score = max(t_score, self._field_token_score(t, name_words, exact_w=70, prefix_w=18, sub_w=6))
                 t_score = max(t_score, self._field_token_score(t, desc_words, exact_w=55, prefix_w=14, sub_w=4))
@@ -535,26 +809,34 @@ class JDTaxonomy:
                 score += 30
 
             if score > 0:
-                scored.append((score, entry.jd_id, entry))
+                scored.append((score, entry.qualified_id, entry))
 
         scored.sort(key=lambda item: (-item[0], item[1]))
-        return [item[2] for item in scored[:limit]]
+        return scored
+
+    def search(self, query: str, *, limit: int = 20) -> list[JDEntry]:
+        if limit < 1:
+            raise JDUsageError("--limit must be >= 1")
+        return [item[2] for item in self.search_scored(query)[:limit]]
 
     def resolve_path(self, target: str, *, root: Path | None = None) -> Path:
-        """Resolve filesystem path under ``root`` for an area, category, or leaf ID."""
-        raw = target.strip()
+        """Resolve filesystem path under ``root`` for a system, area, category, or leaf ID."""
+        raw = self._strip_system(target)
         base = Path(root) if root is not None else self.root
+
+        if not raw:
+            return base
 
         if raw in self._areas:
             area = self._areas[raw]
-            return _find_dir_by_prefix(base, area.area_range) or (
+            return _find_dir_by_prefix(base, area.qualified_range) or _find_dir_by_prefix(base, area.area_range) or (
                 base / _format_dir_name(area.area_range, area.name, self.separator)
             )
 
         cat = self.get_category(raw)
         if cat is not None:
             area_dir = self.resolve_path(cat.area_range, root=base)
-            found = _find_dir_by_prefix(area_dir, cat.cat_prefix)
+            found = _find_dir_by_prefix(area_dir, cat.qualified_prefix) or _find_dir_by_prefix(area_dir, cat.cat_prefix)
             if found is None and cat.cat_num != cat.cat_prefix:
                 found = _find_exact_named_dir(area_dir, cat.cat_num, cat.name)
             if found is None and cat.cat_num != cat.cat_prefix and cat.cat_num not in self._categories:
@@ -569,7 +851,7 @@ class JDTaxonomy:
         if entry.is_category_only:
             return cat_dir
 
-        found = _find_dir_by_prefix(cat_dir, entry.jd_id)
+        found = _find_dir_by_prefix(cat_dir, entry.qualified_id) or _find_dir_by_prefix(cat_dir, entry.jd_id)
         if found is None and entry.cat_num != entry.cat_prefix:
             slot = entry.jd_id.rsplit(".", 1)[1]
             found = _find_dir_by_prefix(cat_dir, f"{entry.cat_num}.{slot}")
@@ -582,8 +864,8 @@ class JDTaxonomy:
         return cat_rec, self._data["areas"][cat_rec.area_range]["categories"][cat_rec.raw_key]
 
     def next_slot(self, scope: str) -> str:
-        """Return the lowest unused category in an area (``12``) or ID in a category (``11.03``)."""
-        raw = scope.strip()
+        """Return the lowest unused category in an area or ID in a category (qualified when ``system`` is set)."""
+        raw = self._strip_system(scope)
         if raw in self._areas:
             m = AREA_RE.match(raw)
             if not m:
@@ -594,14 +876,14 @@ class JDTaxonomy:
             slot = next((n for n in range(lo, hi + 1) if n not in used), None)
             if slot is None:
                 raise JDError(f"Area '{raw}' has no free category numbers")
-            return f"{slot:02d}"
+            return _qualify(self.system, f"{slot:02d}")
 
         cat_rec, cat_node = self._find_category_node(raw)
         ids_map = cat_node.get("ids") or {}
         used = {int(str(k)) for k in ids_map.keys() if str(k).isdigit()}
         for slot in range(1, 100):
             if slot not in used:
-                return f"{cat_rec.cat_prefix}.{slot:02d}"
+                return _qualify(self.system, f"{cat_rec.cat_prefix}.{slot:02d}")
         raise JDError(f"Category '{cat_rec.cat_prefix}' has no free IDs (01-99 all used)")
 
     # --- Mutations ---
@@ -626,7 +908,7 @@ class JDTaxonomy:
         dry_run: bool = False,
         backup: bool = False,
     ) -> AreaRecord:
-        raw_range = area_range.strip()
+        raw_range = self._strip_system(area_range)
         m = AREA_RE.match(raw_range)
         if not m or int(m.group(1)) > int(m.group(2)):
             raise JDUsageError(f"Invalid area range '{area_range}' (expected NN-NN, e.g. 30-39)")
@@ -650,7 +932,7 @@ class JDTaxonomy:
             self._rebuild_views()
             return self._areas[raw_range]
 
-        return AreaRecord(area_range=raw_range, name=clean_name, description=clean_desc)
+        return AreaRecord(area_range=raw_range, name=clean_name, description=clean_desc, system=self.system)
 
     def add(
         self,
@@ -666,12 +948,13 @@ class JDTaxonomy:
         clean_name = name.strip()
         if not clean_name:
             raise JDUsageError("Name cannot be empty")
-        raw_parent = parent.strip()
+        raw_parent = self._strip_system(parent)
+        local_explicit = self._strip_system(explicit_id) if explicit_id is not None else None
         if raw_parent in self._areas:
             return self._add_category(
                 raw_parent,
                 clean_name,
-                explicit_num=explicit_id,
+                explicit_num=local_explicit,
                 description=description,
                 dry_run=dry_run,
                 backup=backup,
@@ -680,7 +963,7 @@ class JDTaxonomy:
             return self._add_id(
                 raw_parent,
                 clean_name,
-                explicit_id=explicit_id,
+                explicit_id=local_explicit,
                 description=description,
                 dry_run=dry_run,
                 backup=backup,
@@ -720,7 +1003,7 @@ class JDTaxonomy:
                 else (cat_num if any(isinstance(k, str) for k in existing_cats.keys()) else num_int)
             )
         else:
-            cat_num = self.next_slot(area_range)
+            cat_num = self._strip_system(self.next_slot(area_range))
             cat_prefix = cat_num
             new_key = cat_num if any(isinstance(k, str) for k in existing_cats.keys()) else int(cat_num)
 
@@ -752,6 +1035,7 @@ class JDTaxonomy:
             has_ids=False,
             description=clean_desc,
             area_description=area_rec.description,
+            system=self.system,
         )
 
     def _add_id(
@@ -779,11 +1063,11 @@ class JDTaxonomy:
                 raise JDUsageError(f"Invalid ID slot '{suffix}' (must be 00-99)")
             slot_int = int(suffix)
         else:
-            slot_int = int(self.next_slot(cat_rec.cat_prefix).rsplit(".", 1)[1])
+            slot_int = int(self._strip_system(self.next_slot(cat_rec.cat_prefix)).rsplit(".", 1)[1])
 
         full_jd = f"{cat_rec.cat_prefix}.{slot_int:02d}"
         if slot_int in {int(str(k)) for k in existing_ids.keys() if str(k).isdigit()}:
-            raise JDError(f"JD ID '{full_jd}' already exists")
+            raise JDError(f"JD ID '{_qualify(self.system, full_jd)}' already exists")
 
         use_str_keys = any(isinstance(k, str) for k in existing_ids.keys())
         new_key: Any = f"{slot_int:02d}" if use_str_keys else slot_int
@@ -819,6 +1103,7 @@ class JDTaxonomy:
             description=clean_desc,
             cat_description=cat_rec.description,
             area_description=cat_rec.area_description,
+            system=self.system,
         )
 
     def edit(
@@ -838,7 +1123,7 @@ class JDTaxonomy:
             if not clean_name:
                 raise JDUsageError("Name cannot be empty")
         clean_desc: str | None = description.strip() if description is not None else None
-        raw = target.strip()
+        raw = self._strip_system(target)
 
         if raw in self._areas:
             area = self._areas[raw]
@@ -855,7 +1140,7 @@ class JDTaxonomy:
                 self.save(backup=backup)
                 self._rebuild_views()
                 return self._areas[raw]
-            return AreaRecord(area_range=raw, name=final_name, description=final_desc)
+            return AreaRecord(area_range=raw, name=final_name, description=final_desc, system=self.system)
 
         cat = self.get_category(raw)
         if cat is not None:
@@ -917,13 +1202,13 @@ class JDTaxonomy:
         dry_run: bool = False,
         backup: bool = False,
     ) -> AreaRecord | CategoryRecord | JDEntry:
-        raw = target.strip()
+        raw = self._strip_system(target)
 
         if raw in self._areas:
             area = self._areas[raw]
             cats = self._data["areas"][raw].get("categories") or {}
             if cats and not force:
-                raise JDError(f"Area '{raw}' has {len(cats)} categories (pass --force to remove)")
+                raise JDError(f"Area '{area.qualified_range}' has {len(cats)} categories (pass --force to remove)")
             if not dry_run:
                 del self._data["areas"][raw]
                 self.save(backup=backup)
@@ -935,7 +1220,7 @@ class JDTaxonomy:
             _, cat_node = self._find_category_node(cat.cat_prefix)
             ids_map = cat_node.get("ids") or {}
             if ids_map and not force:
-                raise JDError(f"Category '{cat.cat_prefix}' has {len(ids_map)} IDs (pass --force to remove)")
+                raise JDError(f"Category '{cat.qualified_prefix}' has {len(ids_map)} IDs (pass --force to remove)")
             if not dry_run:
                 del self._data["areas"][cat.area_range]["categories"][cat.raw_key]
                 self.save(backup=backup)
@@ -966,7 +1251,9 @@ class JDTaxonomy:
     def _scoped_areas(self, scope: str | None) -> list[tuple[AreaRecord, list[CategoryRecord]]]:
         if not scope:
             return [(a, self.categories(a.area_range)) for a in self.areas()]
-        raw = scope.strip()
+        raw = self._strip_system(scope)
+        if not raw:
+            return [(a, self.categories(a.area_range)) for a in self.areas()]
         if raw in self._areas:
             return [(self._areas[raw], self.categories(raw))]
         cat = self.get_category(raw)
@@ -980,41 +1267,51 @@ class JDTaxonomy:
         raise JDError(f"Unknown scope: '{scope}'")
 
     def render_indented(self, scope: str | None = None) -> str:
-        only_entry = self.get(scope) if scope and scope.strip() not in self._areas and self.get_category(scope) is None else None
+        raw_scope = self._strip_system(scope) if scope else ""
+        only_entry = (
+            self.get(raw_scope)
+            if raw_scope and raw_scope not in self._areas and self.get_category(raw_scope) is None
+            else None
+        )
         lines: list[str] = []
         for area, cats in self._scoped_areas(scope):
             area_suffix = f" - {area.description}" if area.description else ""
-            lines.append(f"{area.area_range} {area.name}{area_suffix}")
+            lines.append(f"{area.qualified_range} {area.name}{area_suffix}")
             for cat in cats:
                 cat_suffix = f" - {cat.description}" if cat.description else ""
-                lines.append(f"  {cat.cat_prefix} {cat.name}{cat_suffix}")
+                lines.append(f"  {cat.qualified_prefix} {cat.name}{cat_suffix}")
                 for entry in self.entries(cat.cat_prefix):
                     if entry.is_category_only:
                         continue
                     if only_entry is not None and entry.jd_id != only_entry.jd_id:
                         continue
                     entry_suffix = f" - {entry.description}" if entry.description else ""
-                    lines.append(f"    {entry.jd_id} {entry.name}{entry_suffix}")
-        return "\n".join(lines) + "\n"
+                    lines.append(f"    {entry.qualified_id} {entry.name}{entry_suffix}")
+        return ("\n".join(lines) + "\n") if lines else ""
 
     def render_markdown(self, scope: str | None = None) -> str:
-        only_entry = self.get(scope) if scope and scope.strip() not in self._areas and self.get_category(scope) is None else None
+        raw_scope = self._strip_system(scope) if scope else ""
+        only_entry = (
+            self.get(raw_scope)
+            if raw_scope and raw_scope not in self._areas and self.get_category(raw_scope) is None
+            else None
+        )
         lines: list[str] = []
         for area, cats in self._scoped_areas(scope):
-            lines.append(f"\n# {area.area_range} {area.name}")
+            lines.append(f"\n# {area.qualified_range} {area.name}")
             if area.description:
                 lines.append(area.description)
             for cat in cats:
                 if cat.has_ids:
-                    lines.append(f"## {cat.cat_prefix} {cat.name}")
+                    lines.append(f"## {cat.qualified_prefix} {cat.name}")
                     if cat.description:
                         lines.append(cat.description)
                     for entry in self.entries(cat.cat_prefix):
                         if only_entry is not None and entry.jd_id != only_entry.jd_id:
                             continue
                         entry_suffix = f": {entry.description}" if entry.description else ""
-                        lines.append(f"- {entry.jd_id} {entry.name}{entry_suffix}")
+                        lines.append(f"- {entry.qualified_id} {entry.name}{entry_suffix}")
                 else:
                     cat_suffix = f": {cat.description}" if cat.description else ""
-                    lines.append(f"- {cat.cat_prefix} {cat.name}{cat_suffix}")
+                    lines.append(f"- {cat.qualified_prefix} {cat.name}{cat_suffix}")
         return ("\n".join(lines).strip() + "\n") if lines else ""

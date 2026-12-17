@@ -1,0 +1,24 @@
+# Example work Johnny.Decimal taxonomy (multi-system SYS.AC.ID)
+system: W01
+name: work
+areas:
+  "10-19":
+    name: clients
+    description: active accounts, proposals, and deliverables
+    categories:
+      11:
+        name: active
+        ids:
+          1:
+            name: acme corp
+            description: website redesign, retainer, SOW
+          2: globex
+  "90-99":
+    name: finances
+    categories:
+      91:
+        name: taxes
+        ids:
+          10:
+            name: 2025 corporate taxes
+            description: federal 1120, state filings, CPA
