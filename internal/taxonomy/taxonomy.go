@@ -1,5 +1,3 @@
-// Package taxonomy implements a generic single- and multi-system (SYS.AC.ID)
-// Johnny.Decimal taxonomy engine backed by configurable YAML files.
 package taxonomy
 
 import (
@@ -25,14 +23,12 @@ var (
 	defaultIndexNames = []string{".jd.yaml", "jd.yaml", "index.yaml"}
 )
 
-// Error represents a runtime or state error (CLI exit code 1).
 type Error struct {
 	Msg string
 }
 
 func (e *Error) Error() string { return e.Msg }
 
-// UsageError represents an invalid user argument or syntax error (CLI exit code 2).
 type UsageError struct {
 	Msg string
 }
@@ -47,7 +43,13 @@ func usageErr(format string, args ...any) error {
 	return &UsageError{Msg: fmt.Sprintf(format, args...)}
 }
 
-// Config describes one resolved Johnny.Decimal system configuration.
+type Record interface {
+	ID() string
+	Title() string
+	Desc() string
+	ToMap() map[string]any
+}
+
 type Config struct {
 	Index     string
 	Root      string
@@ -56,7 +58,6 @@ type Config struct {
 	Name      string
 }
 
-// AreaRecord represents a top-level Johnny.Decimal area (e.g. 10-19).
 type AreaRecord struct {
 	AreaRange   string
 	Name        string
@@ -64,18 +65,19 @@ type AreaRecord struct {
 	System      string
 }
 
-func (a AreaRecord) QualifiedRange() string { return qualify(a.System, a.AreaRange) }
+func (a AreaRecord) ID() string    { return qualify(a.System, a.AreaRange) }
+func (a AreaRecord) Title() string { return a.Name }
+func (a AreaRecord) Desc() string  { return a.Description }
 
 func (a AreaRecord) ToMap() map[string]any {
 	return map[string]any{
-		"area":        a.QualifiedRange(),
+		"area":        a.ID(),
 		"name":        a.Name,
 		"description": a.Description,
 		"system":      a.System,
 	}
 }
 
-// CategoryRecord represents a category inside an area (e.g. 11 or 21.web).
 type CategoryRecord struct {
 	AreaRange       string
 	AreaName        string
@@ -89,11 +91,13 @@ type CategoryRecord struct {
 	System          string
 }
 
-func (c CategoryRecord) QualifiedPrefix() string { return qualify(c.System, c.CatPrefix) }
+func (c CategoryRecord) ID() string    { return qualify(c.System, c.CatPrefix) }
+func (c CategoryRecord) Title() string { return c.Name }
+func (c CategoryRecord) Desc() string  { return c.Description }
 
 func (c CategoryRecord) ToMap() map[string]any {
 	return map[string]any{
-		"category":    c.QualifiedPrefix(),
+		"category":    c.ID(),
 		"name":        c.Name,
 		"description": c.Description,
 		"area":        qualify(c.System, c.AreaRange),
@@ -103,7 +107,6 @@ func (c CategoryRecord) ToMap() map[string]any {
 	}
 }
 
-// Entry represents one selectable Johnny.Decimal target (leaf XX.YY or category-only XX).
 type Entry struct {
 	JDID            string
 	Name            string
@@ -119,13 +122,13 @@ type Entry struct {
 	System          string
 }
 
-func (e Entry) QualifiedID() string { return qualify(e.System, e.JDID) }
-
-func (e Entry) Label() string { return e.QualifiedID() + " " + e.Name }
+func (e Entry) ID() string    { return qualify(e.System, e.JDID) }
+func (e Entry) Title() string { return e.Name }
+func (e Entry) Desc() string  { return e.Description }
 
 func (e Entry) ToMap() map[string]any {
 	return map[string]any{
-		"id":            e.QualifiedID(),
+		"id":            e.ID(),
 		"name":          e.Name,
 		"description":   e.Description,
 		"category":      qualify(e.System, e.CatPrefix),
@@ -137,14 +140,17 @@ func (e Entry) ToMap() map[string]any {
 	}
 }
 
-// ScoredEntry pairs a search score with its matching Entry.
 type ScoredEntry struct {
 	Score int
 	QID   string
 	Entry Entry
 }
 
-// ResolveOptions configures registry/config resolution.
+type ScopedTaxonomy struct {
+	Taxonomy *Taxonomy
+	Scope    string
+}
+
 type ResolveOptions struct {
 	ConfigPath        string
 	IndexOverride     string
@@ -157,7 +163,6 @@ type ResolveOptions struct {
 	HasStdin          bool
 }
 
-// Registry routes single- and multi-system (SYS.AC.ID) operations to Taxonomy instances.
 type Registry struct {
 	order     []string
 	systems   map[string]Config
@@ -165,6 +170,10 @@ type Registry struct {
 	stdinText string
 	hasStdin  bool
 	loaded    map[string]*Taxonomy
+}
+
+func (r *Registry) ActiveConfig() Config {
+	return r.systems[r.ActiveKey]
 }
 
 func (r *Registry) SystemConfigs() []Config {
@@ -204,27 +213,21 @@ func (r *Registry) loadKey(key string) (*Taxonomy, error) {
 		return tax, nil
 	}
 	cfg := r.systems[key]
+	opts := LoadOptions{
+		Root:           cfg.Root,
+		Separator:      cfg.Separator,
+		SystemOverride: cfg.System,
+	}
 	var (
 		tax *Taxonomy
 		err error
 	)
 	if r.hasStdin {
-		tax, err = LoadString(r.stdinText, LoadOptions{
-			Root:           cfg.Root,
-			Separator:      cfg.Separator,
-			SystemOverride: cfg.System,
-		})
+		tax, err = LoadString(r.stdinText, opts)
+	} else if cfg.Index == "" {
+		err = runtimeErr("No Johnny.Decimal index found (set --index, $JD_INDEX, ~/.config/jd/config.yaml, or place jd.yaml/index.yaml in this directory)")
 	} else {
-		if cfg.Index == "" {
-			return nil, runtimeErr(
-				"No Johnny.Decimal index found (set --index, $JD_INDEX, ~/.config/jd/config.yaml, or place jd.yaml/index.yaml in this directory)",
-			)
-		}
-		tax, err = LoadFile(cfg.Index, LoadOptions{
-			Root:           cfg.Root,
-			Separator:      cfg.Separator,
-			SystemOverride: cfg.System,
-		})
+		tax, err = LoadFile(cfg.Index, opts)
 	}
 	if err != nil {
 		return nil, err
@@ -245,7 +248,6 @@ func (r *Registry) AllTaxonomies() ([]*Taxonomy, error) {
 	return out, nil
 }
 
-// Route resolves (taxonomy, localTarget) from an optional SYS. prefix or explicit --system.
 func (r *Registry) Route(target, explicitSystem string) (*Taxonomy, string, error) {
 	prefixSys, local := SplitSystemPrefix(target)
 	var normExplicit string
@@ -270,6 +272,38 @@ func (r *Registry) Route(target, explicitSystem string) (*Taxonomy, string, erro
 	return tax, local, nil
 }
 
+func (r *Registry) Targets(scope, explicitSystem string, all bool) ([]ScopedTaxonomy, error) {
+	if all && scope != "" {
+		return nil, usageErr("--all cannot be combined with a positional scope")
+	}
+	if all && explicitSystem != "" {
+		return nil, usageErr("--all cannot be combined with --system")
+	}
+	if all {
+		allTax, err := r.AllTaxonomies()
+		if err != nil {
+			return nil, err
+		}
+		out := make([]ScopedTaxonomy, len(allTax))
+		for i, tax := range allTax {
+			out[i] = ScopedTaxonomy{Taxonomy: tax}
+		}
+		return out, nil
+	}
+	if scope != "" {
+		tax, local, err := r.Route(scope, explicitSystem)
+		if err != nil {
+			return nil, err
+		}
+		return []ScopedTaxonomy{{Taxonomy: tax, Scope: local}}, nil
+	}
+	tax, err := r.GetTaxonomy(explicitSystem)
+	if err != nil {
+		return nil, err
+	}
+	return []ScopedTaxonomy{{Taxonomy: tax}}, nil
+}
+
 func (r *Registry) SearchAll(query string, limit int) ([]Entry, error) {
 	if limit < 1 {
 		return nil, usageErr("--limit must be >= 1")
@@ -289,12 +323,7 @@ func (r *Registry) SearchAll(query string, limit int) ([]Entry, error) {
 		}
 		combined = append(combined, scored...)
 	}
-	sort.Slice(combined, func(i, j int) bool {
-		if combined[i].Score != combined[j].Score {
-			return combined[i].Score > combined[j].Score
-		}
-		return combined[i].QID < combined[j].QID
-	})
+	sortScored(combined)
 	if len(combined) > limit {
 		combined = combined[:limit]
 	}
@@ -305,7 +334,6 @@ func (r *Registry) SearchAll(query string, limit int) ([]Entry, error) {
 	return out, nil
 }
 
-// ValidateSystemID validates and normalizes a [A-Z][0-9][0-9] system identifier.
 func ValidateSystemID(sysID string) (string, error) {
 	norm := strings.ToUpper(strings.TrimSpace(sysID))
 	if !sysRe.MatchString(norm) {
@@ -314,7 +342,6 @@ func ValidateSystemID(sysID string) (string, error) {
 	return norm, nil
 }
 
-// SplitSystemPrefix splits an optional SYS. prefix (e.g. W01.11.01 -> ("W01", "11.01")).
 func SplitSystemPrefix(target string) (string, string) {
 	raw := strings.TrimSpace(target)
 	if raw == "" {
@@ -382,8 +409,7 @@ func findIndexInDir(dir string) string {
 		cand := filepath.Join(dir, name)
 		info, err := os.Stat(cand)
 		if err == nil && !info.IsDir() {
-			abs, err := filepath.Abs(cand)
-			if err == nil {
+			if abs, err := filepath.Abs(cand); err == nil {
 				return abs
 			}
 			return cand
@@ -466,44 +492,42 @@ func readConfigFile(path string) (rawConfigFile, error) {
 	if n := mapGet(root, "root"); n != nil {
 		out.Root = strings.TrimSpace(n.Value)
 	}
-	if sysNode := mapGet(root, "systems"); sysNode != nil {
-		if sysNode.Kind != yaml.MappingNode {
-			return out, runtimeErr("Invalid config YAML at %s: 'systems' must be a mapping", path)
+	sysNode := mapGet(root, "systems")
+	if sysNode == nil {
+		return out, nil
+	}
+	if sysNode.Kind != yaml.MappingNode {
+		return out, runtimeErr("Invalid config YAML at %s: 'systems' must be a mapping", path)
+	}
+	out.Systems = make(map[string]rawSystemEntry, len(sysNode.Content)/2)
+	for i := 0; i+1 < len(sysNode.Content); i += 2 {
+		k := sysNode.Content[i].Value
+		v := sysNode.Content[i+1]
+		if v.Kind != yaml.MappingNode {
+			return out, runtimeErr("Malformed system '%s' in %s: expected a mapping", k, path)
 		}
-		out.Systems = make(map[string]rawSystemEntry, len(sysNode.Content)/2)
-		for i := 0; i+1 < len(sysNode.Content); i += 2 {
-			k := sysNode.Content[i].Value
-			v := sysNode.Content[i+1]
-			if v.Kind != yaml.MappingNode {
-				return out, runtimeErr("Malformed system '%s' in %s: expected a mapping", k, path)
-			}
-			var entry rawSystemEntry
-			if n := mapGet(v, "name"); n != nil {
-				entry.Name = strings.TrimSpace(n.Value)
-			}
-			if n := mapGet(v, "index"); n != nil {
-				entry.Index = strings.TrimSpace(n.Value)
-			}
-			if n := mapGet(v, "root"); n != nil {
-				entry.Root = strings.TrimSpace(n.Value)
-			}
-			if n := mapGet(v, "separator"); n != nil {
-				entry.Separator = n.Value
-				entry.HasSep = true
-			}
-			out.Order = append(out.Order, k)
-			out.Systems[k] = entry
+		var entry rawSystemEntry
+		if n := mapGet(v, "name"); n != nil {
+			entry.Name = strings.TrimSpace(n.Value)
 		}
+		if n := mapGet(v, "index"); n != nil {
+			entry.Index = strings.TrimSpace(n.Value)
+		}
+		if n := mapGet(v, "root"); n != nil {
+			entry.Root = strings.TrimSpace(n.Value)
+		}
+		if n := mapGet(v, "separator"); n != nil {
+			entry.Separator = n.Value
+			entry.HasSep = true
+		}
+		out.Order = append(out.Order, k)
+		out.Systems[k] = entry
 	}
 	return out, nil
 }
 
-// ResolveRegistry resolves a single- or multi-system registry from flags, env, XDG config, or upward walk.
 func ResolveRegistry(opts ResolveOptions) (*Registry, error) {
-	explicitCfg := opts.ConfigPath
-	if explicitCfg == "" {
-		explicitCfg = os.Getenv("JD_CONFIG")
-	}
+	explicitCfg := firstNonEmpty(opts.ConfigPath, os.Getenv("JD_CONFIG"))
 	cfgFile := xdgConfigPath()
 	if explicitCfg != "" {
 		var err error
@@ -533,174 +557,169 @@ func ResolveRegistry(opts ResolveOptions) (*Registry, error) {
 		return nil, err
 	}
 
-	rawSys := opts.SystemOverride
-	if rawSys == "" {
-		rawSys = os.Getenv("JD_SYSTEM")
-	}
 	var normSys string
-	if rawSys != "" {
+	if rawSys := firstNonEmpty(opts.SystemOverride, os.Getenv("JD_SYSTEM")); rawSys != "" {
 		normSys, err = ValidateSystemID(rawSys)
 		if err != nil {
 			return nil, err
 		}
 	}
 
-	rawIndex := opts.IndexOverride
-	if rawIndex == "" {
-		rawIndex = os.Getenv("JD_INDEX")
-	}
-	rawRoot := opts.RootOverride
-	if rawRoot == "" {
-		rawRoot = os.Getenv("JD_ROOT")
-	}
-
+	rawIndex := firstNonEmpty(opts.IndexOverride, os.Getenv("JD_INDEX"))
+	rawRoot := firstNonEmpty(opts.RootOverride, os.Getenv("JD_ROOT"))
 	baseCWD := opts.CWD
 	if baseCWD == "" {
 		baseCWD, _ = os.Getwd()
 	}
 	baseCWD, _ = filepath.Abs(baseCWD)
 
-	// 1. Explicit --index / $JD_INDEX always targets that single taxonomy.
 	if rawIndex != "" {
-		if rawIndex == "-" {
-			rootDir := baseCWD
-			if rawRoot != "" {
-				rootDir, err = expandPath(rawRoot)
-				if err != nil {
-					return nil, err
-				}
-			}
-			key := normSys
-			return &Registry{
-				order:     []string{key},
-				systems:   map[string]Config{key: {Root: rootDir, Separator: defaultSep, System: normSys}},
-				ActiveKey: key,
-				stdinText: opts.StdinText,
-				hasStdin:  opts.HasStdin,
-				loaded:    map[string]*Taxonomy{},
-			}, nil
-		}
-		idxPath, err := expandPath(rawIndex)
-		if err != nil {
-			return nil, err
-		}
-		rootDir := filepath.Dir(idxPath)
+		return buildExplicitIndexRegistry(rawIndex, rawRoot, defaultSep, normSys, baseCWD, opts)
+	}
+	if len(raw.Systems) > 0 && rawRoot == "" {
+		return buildMultiSystemRegistry(raw, opts, defaultSep, normSys, baseCWD)
+	}
+	return buildSingleSystemRegistry(raw, rawRoot, defaultSep, normSys, baseCWD)
+}
+
+func buildExplicitIndexRegistry(rawIndex, rawRoot, sep, sysID, cwd string, opts ResolveOptions) (*Registry, error) {
+	if rawIndex == "-" {
+		rootDir := cwd
 		if rawRoot != "" {
+			var err error
 			rootDir, err = expandPath(rawRoot)
 			if err != nil {
 				return nil, err
 			}
 		}
-		key := normSys
 		return &Registry{
-			order:     []string{key},
-			systems:   map[string]Config{key: {Index: idxPath, Root: rootDir, Separator: defaultSep, System: normSys}},
-			ActiveKey: key,
+			order:     []string{sysID},
+			systems:   map[string]Config{sysID: {Root: rootDir, Separator: sep, System: sysID}},
+			ActiveKey: sysID,
+			stdinText: opts.StdinText,
+			hasStdin:  opts.HasStdin,
 			loaded:    map[string]*Taxonomy{},
 		}, nil
 	}
+	idxPath, err := expandPath(rawIndex)
+	if err != nil {
+		return nil, err
+	}
+	rootDir := filepath.Dir(idxPath)
+	if rawRoot != "" {
+		rootDir, err = expandPath(rawRoot)
+		if err != nil {
+			return nil, err
+		}
+	}
+	return &Registry{
+		order:     []string{sysID},
+		systems:   map[string]Config{sysID: {Index: idxPath, Root: rootDir, Separator: sep, System: sysID}},
+		ActiveKey: sysID,
+		loaded:    map[string]*Taxonomy{},
+	}, nil
+}
 
-	// 2. Multi-system config (systems: {H01: {...}, W01: {...}}).
-	if len(raw.Systems) > 0 && rawRoot == "" {
-		order := make([]string, 0, len(raw.Order))
-		systems := make(map[string]Config, len(raw.Systems))
-		for _, rawKey := range raw.Order {
-			entry := raw.Systems[rawKey]
-			normKey, err := ValidateSystemID(rawKey)
+func buildMultiSystemRegistry(raw rawConfigFile, opts ResolveOptions, defaultSep, normSys, cwd string) (*Registry, error) {
+	order := make([]string, 0, len(raw.Order))
+	systems := make(map[string]Config, len(raw.Systems))
+	for _, rawKey := range raw.Order {
+		entry := raw.Systems[rawKey]
+		normKey, err := ValidateSystemID(rawKey)
+		if err != nil {
+			return nil, err
+		}
+		sep := defaultSep
+		if !opts.HasSeparator && entry.HasSep {
+			sep, err = validateSeparator(entry.Separator)
 			if err != nil {
 				return nil, err
 			}
-			sep := defaultSep
-			if opts.HasSeparator {
-				sep = defaultSep
-			} else if entry.HasSep {
-				sep, err = validateSeparator(entry.Separator)
-				if err != nil {
-					return nil, err
-				}
-			}
-			var eRoot, eIndex string
-			if entry.Root != "" {
-				eRoot, err = expandPath(entry.Root)
-				if err != nil {
-					return nil, err
-				}
-			}
-			if entry.Index != "" {
-				eIndex, err = expandPath(entry.Index)
-				if err != nil {
-					return nil, err
-				}
-			}
-			if eIndex == "" && eRoot != "" {
-				eIndex = findIndexInDir(eRoot)
-			}
-			if eRoot == "" && eIndex != "" {
-				eRoot = filepath.Dir(eIndex)
-			}
-			order = append(order, normKey)
-			systems[normKey] = Config{
-				Index:     eIndex,
-				Root:      eRoot,
-				Separator: sep,
-				System:    normKey,
-				Name:      entry.Name,
-			}
 		}
-
-		active := ""
-		if normSys != "" {
-			if _, ok := systems[normSys]; !ok {
-				return nil, runtimeErr("Unknown system: '%s'", normSys)
-			}
-			active = normSys
-		} else {
-			bestDepth := -1
-			for _, k := range order {
-				r := systems[k].Root
-				if r != "" && isWithinDir(baseCWD, r) {
-					depth := len(strings.Split(r, string(filepath.Separator)))
-					if depth > bestDepth {
-						bestDepth = depth
-						active = k
-					}
-				}
-			}
-			if active == "" && raw.Default != "" {
-				defKey, err := ValidateSystemID(raw.Default)
-				if err != nil {
-					return nil, err
-				}
-				if _, ok := systems[defKey]; !ok {
-					return nil, runtimeErr("Default system '%s' not found in systems", defKey)
-				}
-				active = defKey
-			}
-			if active == "" {
-				active = order[0]
-			}
+		eRoot, err := expandPath(entry.Root)
+		if err != nil {
+			return nil, err
 		}
-		return &Registry{
-			order:     order,
-			systems:   systems,
-			ActiveKey: active,
-			loaded:    map[string]*Taxonomy{},
-		}, nil
+		eIndex, err := expandPath(entry.Index)
+		if err != nil {
+			return nil, err
+		}
+		if eIndex == "" && eRoot != "" {
+			eIndex = findIndexInDir(eRoot)
+		}
+		if eRoot == "" && eIndex != "" {
+			eRoot = filepath.Dir(eIndex)
+		}
+		order = append(order, normKey)
+		systems[normKey] = Config{
+			Index:     eIndex,
+			Root:      eRoot,
+			Separator: sep,
+			System:    normKey,
+			Name:      entry.Name,
+		}
 	}
 
-	// 3. Single-system config, explicit --root (fail-closed), or upward walk.
-	var indexPath, rootDir string
+	active, err := selectActiveSystem(order, systems, normSys, raw.Default, cwd)
+	if err != nil {
+		return nil, err
+	}
+	return &Registry{
+		order:     order,
+		systems:   systems,
+		ActiveKey: active,
+		loaded:    map[string]*Taxonomy{},
+	}, nil
+}
+
+func selectActiveSystem(order []string, systems map[string]Config, override, defKey, cwd string) (string, error) {
+	if override != "" {
+		if _, ok := systems[override]; !ok {
+			return "", runtimeErr("Unknown system: '%s'", override)
+		}
+		return override, nil
+	}
+	bestKey := ""
+	bestDepth := -1
+	for _, k := range order {
+		r := systems[k].Root
+		if r != "" && isWithinDir(cwd, r) {
+			depth := len(strings.Split(r, string(filepath.Separator)))
+			if depth > bestDepth {
+				bestDepth = depth
+				bestKey = k
+			}
+		}
+	}
+	if bestKey != "" {
+		return bestKey, nil
+	}
+	if defKey != "" {
+		normDef, err := ValidateSystemID(defKey)
+		if err != nil {
+			return "", err
+		}
+		if _, ok := systems[normDef]; !ok {
+			return "", runtimeErr("Default system '%s' not found in systems", normDef)
+		}
+		return normDef, nil
+	}
+	return order[0], nil
+}
+
+func buildSingleSystemRegistry(raw rawConfigFile, rawRoot, sep, sysID, cwd string) (*Registry, error) {
+	var (
+		indexPath string
+		rootDir   string
+		err       error
+	)
 	if rawRoot == "" && raw.Index != "" {
 		indexPath, err = expandPath(raw.Index)
 		if err != nil {
 			return nil, err
 		}
 	}
-	cfgRoot := rawRoot
-	if cfgRoot == "" {
-		cfgRoot = raw.Root
-	}
-	if cfgRoot != "" {
+	if cfgRoot := firstNonEmpty(rawRoot, raw.Root); cfgRoot != "" {
 		rootDir, err = expandPath(cfgRoot)
 		if err != nil {
 			return nil, err
@@ -710,29 +729,27 @@ func ResolveRegistry(opts ResolveOptions) (*Registry, error) {
 		if rootDir != "" {
 			indexPath = findIndexInDir(rootDir)
 		} else {
-			indexPath = walkUpForIndex(baseCWD)
+			indexPath = walkUpForIndex(cwd)
 		}
 	}
 	if rootDir == "" && indexPath != "" {
 		rootDir = filepath.Dir(indexPath)
 	}
-
-	key := normSys
 	return &Registry{
-		order:     []string{key},
-		systems:   map[string]Config{key: {Index: indexPath, Root: rootDir, Separator: defaultSep, System: normSys}},
-		ActiveKey: key,
+		order:     []string{sysID},
+		systems:   map[string]Config{sysID: {Index: indexPath, Root: rootDir, Separator: sep, System: sysID}},
+		ActiveKey: sysID,
 		loaded:    map[string]*Taxonomy{},
 	}, nil
 }
 
-// ResolveConfig returns the active resolved Config.
-func ResolveConfig(opts ResolveOptions) (Config, error) {
-	reg, err := ResolveRegistry(opts)
-	if err != nil {
-		return Config{}, err
+func firstNonEmpty(values ...string) string {
+	for _, v := range values {
+		if v != "" {
+			return v
+		}
 	}
-	return reg.systems[reg.ActiveKey], nil
+	return ""
 }
 
 func isWithinDir(path, dir string) bool {
@@ -743,14 +760,12 @@ func isWithinDir(path, dir string) bool {
 	return rel == "." || (!strings.HasPrefix(rel, ".."+string(filepath.Separator)) && rel != "..")
 }
 
-// LoadOptions configures LoadFile / LoadString.
 type LoadOptions struct {
 	Root           string
 	Separator      string
 	SystemOverride string
 }
 
-// Taxonomy is a comment-preserving reader, writer, path resolver, and renderer for a JD YAML index.
 type Taxonomy struct {
 	IndexPath  string
 	Root       string
@@ -769,12 +784,10 @@ type Taxonomy struct {
 	entries    map[string]Entry
 }
 
-// LoadString parses a Johnny.Decimal YAML document from memory (e.g. stdin).
 func LoadString(text string, opts LoadOptions) (*Taxonomy, error) {
 	return loadFromBytes([]byte(text), "", opts)
 }
 
-// LoadFile loads a Johnny.Decimal YAML document from disk.
 func LoadFile(indexPath string, opts LoadOptions) (*Taxonomy, error) {
 	absPath, err := expandPath(indexPath)
 	if err != nil {
@@ -814,14 +827,13 @@ func loadFromBytes(data []byte, indexPath string, opts LoadOptions) (*Taxonomy, 
 		return nil, runtimeErr("Invalid Johnny.Decimal YAML: missing top-level 'areas' mapping")
 	}
 
-	var yamlSys string
+	var yamlSys, overrideSys string
 	if n := mapGet(rootMap, "system"); n != nil && strings.TrimSpace(n.Value) != "" {
 		yamlSys, err = ValidateSystemID(n.Value)
 		if err != nil {
 			return nil, err
 		}
 	}
-	var overrideSys string
 	if opts.SystemOverride != "" {
 		overrideSys, err = ValidateSystemID(opts.SystemOverride)
 		if err != nil {
@@ -831,10 +843,7 @@ func loadFromBytes(data []byte, indexPath string, opts LoadOptions) (*Taxonomy, 
 	if yamlSys != "" && overrideSys != "" && yamlSys != overrideSys {
 		return nil, runtimeErr("Taxonomy declares system '%s', conflicting with '%s'", yamlSys, overrideSys)
 	}
-	sysID := yamlSys
-	if sysID == "" {
-		sysID = overrideSys
-	}
+	sysID := firstNonEmpty(yamlSys, overrideSys)
 
 	sysName := ""
 	if n := mapGet(rootMap, "name"); n != nil {
@@ -893,10 +902,7 @@ func (t *Taxonomy) rebuildViews() error {
 			return runtimeErr("Malformed area '%s': missing 'name'", areaRange)
 		}
 		areaName := nameNode.Value
-		areaDesc := ""
-		if d := mapGet(areaVal, "description"); d != nil {
-			areaDesc = strings.TrimSpace(d.Value)
-		}
+		areaDesc := nodeDesc(areaVal)
 		t.areaOrder = append(t.areaOrder, areaRange)
 		t.areas[areaRange] = AreaRecord{
 			AreaRange:   areaRange,
@@ -921,10 +927,7 @@ func (t *Taxonomy) rebuildViews() error {
 			}
 			catNum, catPrefix := normalizeCatKey(rawKey)
 			catName := cNameNode.Value
-			catDesc := ""
-			if d := mapGet(catVal, "description"); d != nil {
-				catDesc = strings.TrimSpace(d.Value)
-			}
+			catDesc := nodeDesc(catVal)
 			idsNode := mapGet(catVal, "ids")
 			hasIDs := idsNode != nil && idsNode.Kind == yaml.MappingNode && len(idsNode.Content) > 0
 
@@ -942,32 +945,7 @@ func (t *Taxonomy) rebuildViews() error {
 				System:          t.System,
 			}
 
-			if hasIDs {
-				for k := 0; k+1 < len(idsNode.Content); k += 2 {
-					idKey := strings.TrimSpace(idsNode.Content[k].Value)
-					idVal := idsNode.Content[k+1]
-					jdID := fmt.Sprintf("%s.%s", catPrefix, pad2(idKey))
-					idName, idDesc, err := parseIDNode(jdID, idVal)
-					if err != nil {
-						return err
-					}
-					t.entryOrder = append(t.entryOrder, jdID)
-					t.entries[jdID] = Entry{
-						JDID:            jdID,
-						Name:            idName,
-						CatNum:          catNum,
-						CatPrefix:       catPrefix,
-						CatName:         catName,
-						AreaRange:       areaRange,
-						AreaName:        areaName,
-						IsCategoryOnly:  false,
-						Description:     idDesc,
-						CatDescription:  catDesc,
-						AreaDescription: areaDesc,
-						System:          t.System,
-					}
-				}
-			} else {
+			if !hasIDs {
 				t.entryOrder = append(t.entryOrder, catPrefix)
 				t.entries[catPrefix] = Entry{
 					JDID:            catPrefix,
@@ -983,10 +961,40 @@ func (t *Taxonomy) rebuildViews() error {
 					AreaDescription: areaDesc,
 					System:          t.System,
 				}
+				continue
+			}
+			for k := 0; k+1 < len(idsNode.Content); k += 2 {
+				idKey := strings.TrimSpace(idsNode.Content[k].Value)
+				jdID := catPrefix + "." + pad2(idKey)
+				idName, idDesc, err := parseIDNode(jdID, idsNode.Content[k+1])
+				if err != nil {
+					return err
+				}
+				t.entryOrder = append(t.entryOrder, jdID)
+				t.entries[jdID] = Entry{
+					JDID:            jdID,
+					Name:            idName,
+					CatNum:          catNum,
+					CatPrefix:       catPrefix,
+					CatName:         catName,
+					AreaRange:       areaRange,
+					AreaName:        areaName,
+					Description:     idDesc,
+					CatDescription:  catDesc,
+					AreaDescription: areaDesc,
+					System:          t.System,
+				}
 			}
 		}
 	}
 	return nil
+}
+
+func nodeDesc(m *yaml.Node) string {
+	if d := mapGet(m, "description"); d != nil {
+		return strings.TrimSpace(d.Value)
+	}
+	return ""
 }
 
 func parseIDNode(jdID string, node *yaml.Node) (string, string, error) {
@@ -995,11 +1003,7 @@ func parseIDNode(jdID string, node *yaml.Node) (string, string, error) {
 		if nameNode == nil || strings.TrimSpace(nameNode.Value) == "" {
 			return "", "", runtimeErr("Malformed ID '%s': mapping must include a non-empty 'name'", jdID)
 		}
-		desc := ""
-		if d := mapGet(node, "description"); d != nil {
-			desc = strings.TrimSpace(d.Value)
-		}
-		return strings.TrimSpace(nameNode.Value), desc, nil
+		return strings.TrimSpace(nameNode.Value), nodeDesc(node), nil
 	}
 	if node.Kind == yaml.ScalarNode && node.Tag != "!!null" && strings.TrimSpace(node.Value) != "" {
 		return strings.TrimSpace(node.Value), "", nil
@@ -1011,18 +1015,12 @@ func (t *Taxonomy) stripSystem(target string) (string, error) {
 	prefixSys, local := SplitSystemPrefix(target)
 	if prefixSys != "" {
 		if t.System == "" || prefixSys != t.System {
-			sysLabel := t.System
-			if sysLabel == "" {
-				sysLabel = "(none)"
-			}
-			return "", runtimeErr("Target '%s' does not belong to system '%s'", target, sysLabel)
+			return "", runtimeErr("Target '%s' does not belong to system '%s'", target, firstNonEmpty(t.System, "(none)"))
 		}
 		return local, nil
 	}
 	return strings.TrimSpace(target), nil
 }
-
-// --- Queries ---
 
 func (t *Taxonomy) Areas() []AreaRecord {
 	out := make([]AreaRecord, 0, len(t.areaOrder))
@@ -1135,8 +1133,6 @@ func (t *Taxonomy) GetCategory(category string) (CategoryRecord, bool) {
 	return c, ok
 }
 
-// --- Weighted search with plural and typo tolerance ---
-
 func isWordOrPluralMatch(token, word string) bool {
 	if word == token {
 		return true
@@ -1169,13 +1165,9 @@ func fieldTokenScore(token string, words []string, exactW, prefixW, subW int) in
 			return exactW
 		}
 		if len(token) >= 3 && strings.HasPrefix(w, token) {
-			if prefixW > best {
-				best = prefixW
-			}
+			best = max(best, prefixW)
 		} else if subW > 0 && len(token) >= 4 && strings.Contains(w, token) {
-			if subW > best {
-				best = subW
-			}
+			best = max(best, subW)
 		}
 	}
 	return best
@@ -1186,10 +1178,6 @@ func damerauSimilarity(a, b string) float64 {
 	la, lb := len(ra), len(rb)
 	if la == 0 && lb == 0 {
 		return 1.0
-	}
-	maxLen := la
-	if lb > maxLen {
-		maxLen = lb
 	}
 	d := make([][]int, la+1)
 	for i := range d {
@@ -1207,14 +1195,21 @@ func damerauSimilarity(a, b string) float64 {
 			}
 			v := min(d[i-1][j]+1, d[i][j-1]+1, d[i-1][j-1]+cost)
 			if i > 1 && j > 1 && ra[i-1] == rb[j-2] && ra[i-2] == rb[j-1] {
-				if trans := d[i-2][j-2] + cost; trans < v {
-					v = trans
-				}
+				v = min(v, d[i-2][j-2]+cost)
 			}
 			d[i][j] = v
 		}
 	}
-	return 1.0 - float64(d[la][lb])/float64(maxLen)
+	return 1.0 - float64(d[la][lb])/float64(max(la, lb))
+}
+
+func sortScored(items []ScoredEntry) {
+	sort.Slice(items, func(i, j int) bool {
+		if items[i].Score != items[j].Score {
+			return items[i].Score > items[j].Score
+		}
+		return items[i].QID < items[j].QID
+	})
 }
 
 func (t *Taxonomy) SearchScored(query string) ([]ScoredEntry, error) {
@@ -1233,98 +1228,93 @@ func (t *Taxonomy) SearchScored(query string) ([]ScoredEntry, error) {
 	var scored []ScoredEntry
 	for _, key := range t.entryOrder {
 		entry := t.entries[key]
-		idLow := strings.ToLower(entry.JDID)
-		qidLow := strings.ToLower(entry.QualifiedID())
-		nameLow := strings.ToLower(entry.Name)
-		descLow := strings.ToLower(entry.Description)
-		catNameLow := strings.ToLower(entry.CatName)
-		catDescLow := strings.ToLower(entry.CatDescription)
-		areaNameLow := strings.ToLower(entry.AreaName)
-		areaDescLow := strings.ToLower(entry.AreaDescription)
+		if score := scoreEntry(entry, q, tokens, phraseRe); score > 0 {
+			scored = append(scored, ScoredEntry{Score: score, QID: entry.ID(), Entry: entry})
+		}
+	}
+	sortScored(scored)
+	return scored, nil
+}
 
-		nameWords := wordRe.FindAllString(nameLow, -1)
-		descWords := wordRe.FindAllString(descLow, -1)
-		catNameWords := wordRe.FindAllString(catNameLow, -1)
-		catDescWords := wordRe.FindAllString(catDescLow, -1)
-		areaNameWords := wordRe.FindAllString(areaNameLow, -1)
-		areaDescWords := wordRe.FindAllString(areaDescLow, -1)
+func scoreEntry(entry Entry, q string, tokens []string, phraseRe *regexp.Regexp) int {
+	idLow := strings.ToLower(entry.JDID)
+	qidLow := strings.ToLower(entry.ID())
+	nameLow := strings.ToLower(entry.Name)
+	descLow := strings.ToLower(entry.Description)
+	catNameLow := strings.ToLower(entry.CatName)
+	catDescLow := strings.ToLower(entry.CatDescription)
+	areaNameLow := strings.ToLower(entry.AreaName)
+	areaDescLow := strings.ToLower(entry.AreaDescription)
 
-		var fuzzyWords []string
-		for _, ws := range [][]string{nameWords, descWords, catNameWords, catDescWords} {
-			for _, w := range ws {
-				if len(w) >= 3 {
-					fuzzyWords = append(fuzzyWords, w)
-				}
+	nameWords := wordRe.FindAllString(nameLow, -1)
+	descWords := wordRe.FindAllString(descLow, -1)
+	catNameWords := wordRe.FindAllString(catNameLow, -1)
+	catDescWords := wordRe.FindAllString(catDescLow, -1)
+	areaNameWords := wordRe.FindAllString(areaNameLow, -1)
+	areaDescWords := wordRe.FindAllString(areaDescLow, -1)
+
+	var fuzzyWords []string
+	for _, ws := range [][]string{nameWords, descWords, catNameWords, catDescWords} {
+		for _, w := range ws {
+			if len(w) >= 3 {
+				fuzzyWords = append(fuzzyWords, w)
 			}
-		}
-
-		score := 0
-		if q == idLow || q == qidLow {
-			score += 120
-		} else if strings.HasPrefix(idLow, q) || strings.HasPrefix(qidLow, q) {
-			score += 90
-		}
-		if q == nameLow {
-			score += 50
-		}
-		if phraseRe.MatchString(nameLow) {
-			score += 35
-		}
-		if descLow != "" && phraseRe.MatchString(descLow) {
-			score += 30
-		}
-		if phraseRe.MatchString(catNameLow) {
-			score += 20
-		}
-		if catDescLow != "" && phraseRe.MatchString(catDescLow) {
-			score += 15
-		}
-
-		matchedTokens := 0
-		for _, tok := range tokens {
-			tScore := 0
-			if tok == idLow || tok == qidLow || strings.HasPrefix(idLow, tok) || strings.HasPrefix(qidLow, tok) {
-				tScore = max(tScore, 40)
-			}
-			tScore = max(tScore, fieldTokenScore(tok, nameWords, 70, 18, 6))
-			tScore = max(tScore, fieldTokenScore(tok, descWords, 55, 14, 4))
-			tScore = max(tScore, fieldTokenScore(tok, catNameWords, 42, 12, 3))
-			tScore = max(tScore, fieldTokenScore(tok, catDescWords, 30, 8, 2))
-			tScore = max(tScore, fieldTokenScore(tok, areaNameWords, 14, 4, 0))
-			tScore = max(tScore, fieldTokenScore(tok, areaDescWords, 10, 3, 0))
-
-			if tScore > 0 {
-				score += tScore
-				matchedTokens++
-			} else if len(tok) >= 4 && len(fuzzyWords) > 0 {
-				bestSim := 0.0
-				for _, w := range fuzzyWords {
-					if sim := damerauSimilarity(tok, w); sim > bestSim {
-						bestSim = sim
-					}
-				}
-				if bestSim >= 0.78 {
-					score += 12
-					matchedTokens++
-				}
-			}
-		}
-
-		if len(tokens) > 1 && matchedTokens == len(tokens) {
-			score += 30
-		}
-		if score > 0 {
-			scored = append(scored, ScoredEntry{Score: score, QID: entry.QualifiedID(), Entry: entry})
 		}
 	}
 
-	sort.Slice(scored, func(i, j int) bool {
-		if scored[i].Score != scored[j].Score {
-			return scored[i].Score > scored[j].Score
+	score := 0
+	if q == idLow || q == qidLow {
+		score += 120
+	} else if strings.HasPrefix(idLow, q) || strings.HasPrefix(qidLow, q) {
+		score += 90
+	}
+	if q == nameLow {
+		score += 50
+	}
+	if phraseRe.MatchString(nameLow) {
+		score += 35
+	}
+	if descLow != "" && phraseRe.MatchString(descLow) {
+		score += 30
+	}
+	if phraseRe.MatchString(catNameLow) {
+		score += 20
+	}
+	if catDescLow != "" && phraseRe.MatchString(catDescLow) {
+		score += 15
+	}
+
+	matched := 0
+	for _, tok := range tokens {
+		tScore := 0
+		if tok == idLow || tok == qidLow || strings.HasPrefix(idLow, tok) || strings.HasPrefix(qidLow, tok) {
+			tScore = 40
 		}
-		return scored[i].QID < scored[j].QID
-	})
-	return scored, nil
+		tScore = max(tScore, fieldTokenScore(tok, nameWords, 70, 18, 6))
+		tScore = max(tScore, fieldTokenScore(tok, descWords, 55, 14, 4))
+		tScore = max(tScore, fieldTokenScore(tok, catNameWords, 42, 12, 3))
+		tScore = max(tScore, fieldTokenScore(tok, catDescWords, 30, 8, 2))
+		tScore = max(tScore, fieldTokenScore(tok, areaNameWords, 14, 4, 0))
+		tScore = max(tScore, fieldTokenScore(tok, areaDescWords, 10, 3, 0))
+
+		if tScore > 0 {
+			score += tScore
+			matched++
+		} else if len(tok) >= 4 && len(fuzzyWords) > 0 {
+			bestSim := 0.0
+			for _, w := range fuzzyWords {
+				bestSim = max(bestSim, damerauSimilarity(tok, w))
+			}
+			if bestSim >= 0.78 {
+				score += 12
+				matched++
+			}
+		}
+	}
+	if len(tokens) > 1 && matched == len(tokens) {
+		score += 30
+	}
+	return score
 }
 
 func (t *Taxonomy) Search(query string, limit int) ([]Entry, error) {
@@ -1344,8 +1334,6 @@ func (t *Taxonomy) Search(query string, limit int) ([]Entry, error) {
 	}
 	return out, nil
 }
-
-// --- Path resolution ---
 
 func formatDirName(prefix, name, sep string) string {
 	clean := strings.TrimSpace(name)
@@ -1400,25 +1388,18 @@ func findExactNamedDir(parent, prefix, name string) string {
 	return ""
 }
 
-// ResolvePath resolves the filesystem path under root for a system, area, category, or leaf ID.
 func (t *Taxonomy) ResolvePath(target, rootOverride string) (string, error) {
 	raw, err := t.stripSystem(target)
 	if err != nil {
 		return "", err
 	}
-	base := t.Root
-	if rootOverride != "" {
-		base = rootOverride
-	}
+	base := firstNonEmpty(rootOverride, t.Root)
 	if raw == "" {
 		return base, nil
 	}
 
 	if area, ok := t.areas[raw]; ok {
-		if f := findDirByPrefix(base, area.QualifiedRange()); f != "" {
-			return f, nil
-		}
-		if f := findDirByPrefix(base, area.AreaRange); f != "" {
+		if f := firstNonEmpty(findDirByPrefix(base, area.ID()), findDirByPrefix(base, area.AreaRange)); f != "" {
 			return f, nil
 		}
 		return filepath.Join(base, formatDirName(area.AreaRange, area.Name, t.Separator)), nil
@@ -1429,10 +1410,7 @@ func (t *Taxonomy) ResolvePath(target, rootOverride string) (string, error) {
 		if err != nil {
 			return "", err
 		}
-		found := findDirByPrefix(areaDir, cat.QualifiedPrefix())
-		if found == "" {
-			found = findDirByPrefix(areaDir, cat.CatPrefix)
-		}
+		found := firstNonEmpty(findDirByPrefix(areaDir, cat.ID()), findDirByPrefix(areaDir, cat.CatPrefix))
 		if found == "" && cat.CatNum != cat.CatPrefix {
 			found = findExactNamedDir(areaDir, cat.CatNum, cat.Name)
 		}
@@ -1458,13 +1436,9 @@ func (t *Taxonomy) ResolvePath(target, rootOverride string) (string, error) {
 	if entry.IsCategoryOnly {
 		return catDir, nil
 	}
-	found := findDirByPrefix(catDir, entry.QualifiedID())
-	if found == "" {
-		found = findDirByPrefix(catDir, entry.JDID)
-	}
+	found := firstNonEmpty(findDirByPrefix(catDir, entry.ID()), findDirByPrefix(catDir, entry.JDID))
 	if found == "" && entry.CatNum != entry.CatPrefix {
-		parts := strings.Split(entry.JDID, ".")
-		slot := parts[len(parts)-1]
+		slot := lastDotPart(entry.JDID)
 		found = findDirByPrefix(catDir, entry.CatNum+"."+slot)
 	}
 	if found != "" {
@@ -1472,8 +1446,6 @@ func (t *Taxonomy) ResolvePath(target, rootOverride string) (string, error) {
 	}
 	return filepath.Join(catDir, formatDirName(entry.JDID, entry.Name, t.Separator)), nil
 }
-
-// --- Slot allocation ---
 
 func (t *Taxonomy) NextSlot(scope string) (string, error) {
 	raw, err := t.stripSystem(scope)
@@ -1487,9 +1459,8 @@ func (t *Taxonomy) NextSlot(scope string) (string, error) {
 		}
 		lo, _ := strconv.Atoi(m[1])
 		hi, _ := strconv.Atoi(m[2])
-		areaNode := mapGet(t.areasNode, raw)
 		used := map[int]bool{}
-		if cats := mapGet(areaNode, "categories"); cats != nil && cats.Kind == yaml.MappingNode {
+		if cats := mapGet(mapGet(t.areasNode, raw), "categories"); cats != nil && cats.Kind == yaml.MappingNode {
 			for i := 0; i+1 < len(cats.Content); i += 2 {
 				cNum, _ := normalizeCatKey(cats.Content[i].Value)
 				if n, err := strconv.Atoi(cNum); err == nil {
@@ -1531,17 +1502,26 @@ func (t *Taxonomy) findCategoryNode(category string) (CategoryRecord, *yaml.Node
 		return CategoryRecord{}, nil, runtimeErr("Unknown category: '%s'", category)
 	}
 	areaNode := mapGet(t.areasNode, catRec.AreaRange)
-	catsNode := mapGet(areaNode, "categories")
-	catNode := mapGet(catsNode, catRec.RawKey)
+	catNode := mapGet(mapGet(areaNode, "categories"), catRec.RawKey)
 	if catNode == nil {
 		return CategoryRecord{}, nil, runtimeErr("Could not locate category '%s'", category)
 	}
 	return catRec, catNode, nil
 }
 
-// --- Mutations ---
+func (t *Taxonomy) findIDSlot(entry Entry, target string) (*yaml.Node, *yaml.Node, int, error) {
+	_, catNode, err := t.findCategoryNode(entry.CatPrefix)
+	if err != nil {
+		return nil, nil, -1, err
+	}
+	idsNode := mapGet(catNode, "ids")
+	idx := findSlotIndex(idsNode, lastDotPart(entry.JDID))
+	if idx < 0 {
+		return nil, nil, -1, runtimeErr("Could not locate key for '%s'", target)
+	}
+	return catNode, idsNode, idx, nil
+}
 
-// Save atomically persists the taxonomy YAML, preserving comments and formatting.
 func (t *Taxonomy) Save(backup bool) error {
 	if t.IndexPath == "" {
 		return runtimeErr("Cannot write to an in-memory/stdin taxonomy")
@@ -1572,6 +1552,13 @@ func (t *Taxonomy) Save(backup bool) error {
 	return nil
 }
 
+func (t *Taxonomy) persist(backup bool) error {
+	if err := t.Save(backup); err != nil {
+		return err
+	}
+	return t.rebuildViews()
+}
+
 type MutateOptions struct {
 	ExplicitID  string
 	Description *string
@@ -1600,38 +1587,30 @@ func (t *Taxonomy) AddArea(areaRange, name string, opts MutateOptions) (AreaReco
 	if _, exists := t.areas[rawRange]; exists {
 		return AreaRecord{}, runtimeErr("Area '%s' already exists", rawRange)
 	}
-	cleanDesc := ""
-	if opts.Description != nil {
-		cleanDesc = strings.TrimSpace(*opts.Description)
-	}
+	cleanDesc := trimOpt(opts.Description)
 
-	if !opts.DryRun {
-		if t.areasNode == nil || t.areasNode.Kind != yaml.MappingNode {
-			t.areasNode = &yaml.Node{Kind: yaml.MappingNode, Tag: "!!map"}
-			mapSet(t.rootMap, "areas", t.areasNode)
-		}
-		areaMap := &yaml.Node{Kind: yaml.MappingNode, Tag: "!!map"}
-		mapAppend(areaMap, strNode("name"), strNode(cleanName))
-		if cleanDesc != "" {
-			mapAppend(areaMap, strNode("description"), strNode(cleanDesc))
-		}
-		mapAppend(areaMap, strNode("categories"), &yaml.Node{Kind: yaml.MappingNode, Tag: "!!map"})
-		keyNode := &yaml.Node{Kind: yaml.ScalarNode, Tag: "!!str", Value: rawRange, Style: yaml.DoubleQuotedStyle}
-		mapAppend(t.areasNode, keyNode, areaMap)
-		if err := t.Save(opts.Backup); err != nil {
-			return AreaRecord{}, err
-		}
-		if err := t.rebuildViews(); err != nil {
-			return AreaRecord{}, err
-		}
-		return t.areas[rawRange], nil
+	if opts.DryRun {
+		return AreaRecord{AreaRange: rawRange, Name: cleanName, Description: cleanDesc, System: t.System}, nil
 	}
-	return AreaRecord{AreaRange: rawRange, Name: cleanName, Description: cleanDesc, System: t.System}, nil
+	if t.areasNode == nil || t.areasNode.Kind != yaml.MappingNode {
+		t.areasNode = &yaml.Node{Kind: yaml.MappingNode, Tag: "!!map"}
+		mapSet(t.rootMap, "areas", t.areasNode)
+	}
+	areaMap := &yaml.Node{Kind: yaml.MappingNode, Tag: "!!map"}
+	mapAppend(areaMap, strNode("name"), strNode(cleanName))
+	if cleanDesc != "" {
+		mapAppend(areaMap, strNode("description"), strNode(cleanDesc))
+	}
+	mapAppend(areaMap, strNode("categories"), &yaml.Node{Kind: yaml.MappingNode, Tag: "!!map"})
+	keyNode := &yaml.Node{Kind: yaml.ScalarNode, Tag: "!!str", Value: rawRange, Style: yaml.DoubleQuotedStyle}
+	mapAppend(t.areasNode, keyNode, areaMap)
+	if err := t.persist(opts.Backup); err != nil {
+		return AreaRecord{}, err
+	}
+	return t.areas[rawRange], nil
 }
 
-// Add adds a category when parent is an area, or a leaf ID when parent is a category.
-// Returns either CategoryRecord or Entry.
-func (t *Taxonomy) Add(parent, name string, opts MutateOptions) (any, error) {
+func (t *Taxonomy) Add(parent, name string, opts MutateOptions) (Record, error) {
 	cleanName := strings.TrimSpace(name)
 	if cleanName == "" {
 		return nil, usageErr("Name cannot be empty")
@@ -1690,46 +1669,38 @@ func (t *Taxonomy) addCategory(areaRange, cleanName, explicitNum string, opts Mu
 	}
 
 	keyNode := makeKeyNode(existingCats, catPrefix)
-	cleanDesc := ""
-	if opts.Description != nil {
-		cleanDesc = strings.TrimSpace(*opts.Description)
-	}
+	cleanDesc := trimOpt(opts.Description)
 
-	if !opts.DryRun {
-		catsMap := mapGet(areaNode, "categories")
-		if catsMap == nil || catsMap.Kind != yaml.MappingNode {
-			catsMap = &yaml.Node{Kind: yaml.MappingNode, Tag: "!!map"}
-			mapSet(areaNode, "categories", catsMap)
-		}
-		catMap := &yaml.Node{Kind: yaml.MappingNode, Tag: "!!map"}
-		mapAppend(catMap, strNode("name"), strNode(cleanName))
-		if cleanDesc != "" {
-			mapAppend(catMap, strNode("description"), strNode(cleanDesc))
-		}
-		mapAppend(catsMap, keyNode, catMap)
-		if err := t.Save(opts.Backup); err != nil {
-			return CategoryRecord{}, err
-		}
-		if err := t.rebuildViews(); err != nil {
-			return CategoryRecord{}, err
-		}
-		rec, _ := t.GetCategory(catPrefix)
-		return rec, nil
+	if opts.DryRun {
+		areaRec := t.areas[areaRange]
+		return CategoryRecord{
+			AreaRange:       areaRange,
+			AreaName:        areaRec.Name,
+			RawKey:          keyNode.Value,
+			CatNum:          catNum,
+			CatPrefix:       catPrefix,
+			Name:            cleanName,
+			Description:     cleanDesc,
+			AreaDescription: areaRec.Description,
+			System:          t.System,
+		}, nil
 	}
-
-	areaRec := t.areas[areaRange]
-	return CategoryRecord{
-		AreaRange:       areaRange,
-		AreaName:        areaRec.Name,
-		RawKey:          keyNode.Value,
-		CatNum:          catNum,
-		CatPrefix:       catPrefix,
-		Name:            cleanName,
-		HasIDs:          false,
-		Description:     cleanDesc,
-		AreaDescription: areaRec.Description,
-		System:          t.System,
-	}, nil
+	catsMap := mapGet(areaNode, "categories")
+	if catsMap == nil || catsMap.Kind != yaml.MappingNode {
+		catsMap = &yaml.Node{Kind: yaml.MappingNode, Tag: "!!map"}
+		mapSet(areaNode, "categories", catsMap)
+	}
+	catMap := &yaml.Node{Kind: yaml.MappingNode, Tag: "!!map"}
+	mapAppend(catMap, strNode("name"), strNode(cleanName))
+	if cleanDesc != "" {
+		mapAppend(catMap, strNode("description"), strNode(cleanDesc))
+	}
+	mapAppend(catsMap, keyNode, catMap)
+	if err := t.persist(opts.Backup); err != nil {
+		return CategoryRecord{}, err
+	}
+	rec, _ := t.GetCategory(catPrefix)
+	return rec, nil
 }
 
 func (t *Taxonomy) addID(category, cleanName, explicitID string, opts MutateOptions) (Entry, error) {
@@ -1761,8 +1732,7 @@ func (t *Taxonomy) addID(category, cleanName, explicitID string, opts MutateOpti
 			return Entry{}, err
 		}
 		localNext, _ := t.stripSystem(next)
-		parts := strings.Split(localNext, ".")
-		slotInt, _ = strconv.Atoi(parts[len(parts)-1])
+		slotInt, _ = strconv.Atoi(lastDotPart(localNext))
 	}
 
 	fullJD := fmt.Sprintf("%s.%02d", catRec.CatPrefix, slotInt)
@@ -1775,53 +1745,44 @@ func (t *Taxonomy) addID(category, cleanName, explicitID string, opts MutateOpti
 	}
 
 	keyNode := makeSlotKeyNode(existingIDs, slotInt)
-	cleanDesc := ""
-	if opts.Description != nil {
-		cleanDesc = strings.TrimSpace(*opts.Description)
-	}
+	cleanDesc := trimOpt(opts.Description)
 
-	if !opts.DryRun {
-		idsMap := mapGet(catNode, "ids")
-		if idsMap == nil || idsMap.Kind != yaml.MappingNode {
-			idsMap = &yaml.Node{Kind: yaml.MappingNode, Tag: "!!map"}
-			mapSet(catNode, "ids", idsMap)
-		}
-		var valNode *yaml.Node
-		if cleanDesc != "" {
-			valNode = &yaml.Node{Kind: yaml.MappingNode, Tag: "!!map"}
-			mapAppend(valNode, strNode("name"), strNode(cleanName))
-			mapAppend(valNode, strNode("description"), strNode(cleanDesc))
-		} else {
-			valNode = strNode(cleanName)
-		}
-		mapAppend(idsMap, keyNode, valNode)
-		if err := t.Save(opts.Backup); err != nil {
-			return Entry{}, err
-		}
-		if err := t.rebuildViews(); err != nil {
-			return Entry{}, err
-		}
-		created, _ := t.Get(fullJD)
-		return created, nil
+	if opts.DryRun {
+		return Entry{
+			JDID:            fullJD,
+			Name:            cleanName,
+			CatNum:          catRec.CatNum,
+			CatPrefix:       catRec.CatPrefix,
+			CatName:         catRec.Name,
+			AreaRange:       catRec.AreaRange,
+			AreaName:        catRec.AreaName,
+			Description:     cleanDesc,
+			CatDescription:  catRec.Description,
+			AreaDescription: catRec.AreaDescription,
+			System:          t.System,
+		}, nil
 	}
-
-	return Entry{
-		JDID:            fullJD,
-		Name:            cleanName,
-		CatNum:          catRec.CatNum,
-		CatPrefix:       catRec.CatPrefix,
-		CatName:         catRec.Name,
-		AreaRange:       catRec.AreaRange,
-		AreaName:        catRec.AreaName,
-		IsCategoryOnly:  false,
-		Description:     cleanDesc,
-		CatDescription:  catRec.Description,
-		AreaDescription: catRec.AreaDescription,
-		System:          t.System,
-	}, nil
+	idsMap := mapGet(catNode, "ids")
+	if idsMap == nil || idsMap.Kind != yaml.MappingNode {
+		idsMap = &yaml.Node{Kind: yaml.MappingNode, Tag: "!!map"}
+		mapSet(catNode, "ids", idsMap)
+	}
+	var valNode *yaml.Node
+	if cleanDesc != "" {
+		valNode = &yaml.Node{Kind: yaml.MappingNode, Tag: "!!map"}
+		mapAppend(valNode, strNode("name"), strNode(cleanName))
+		mapAppend(valNode, strNode("description"), strNode(cleanDesc))
+	} else {
+		valNode = strNode(cleanName)
+	}
+	mapAppend(idsMap, keyNode, valNode)
+	if err := t.persist(opts.Backup); err != nil {
+		return Entry{}, err
+	}
+	created, _ := t.Get(fullJD)
+	return created, nil
 }
 
-// EditOptions configures Edit.
 type EditOptions struct {
 	Name        *string
 	Description *string
@@ -1829,8 +1790,7 @@ type EditOptions struct {
 	Backup      bool
 }
 
-// Edit updates the name and/or description of an area, category, or ID.
-func (t *Taxonomy) Edit(target string, opts EditOptions) (any, error) {
+func (t *Taxonomy) Edit(target string, opts EditOptions) (Record, error) {
 	if opts.Name == nil && opts.Description == nil {
 		return nil, usageErr("Provide --name, --desc, or both")
 	}
@@ -1853,35 +1813,16 @@ func (t *Taxonomy) Edit(target string, opts EditOptions) (any, error) {
 	}
 
 	if area, ok := t.areas[raw]; ok {
-		finalName := area.Name
-		if cleanName != nil {
-			finalName = *cleanName
+		finalName, finalDesc := resolveEditedFields(area.Name, area.Description, cleanName, cleanDesc)
+		if opts.DryRun {
+			area.Name, area.Description = finalName, finalDesc
+			return area, nil
 		}
-		finalDesc := area.Description
-		if cleanDesc != nil {
-			finalDesc = *cleanDesc
+		applyMapEdit(mapGet(t.areasNode, raw), finalName, cleanDesc)
+		if err := t.persist(opts.Backup); err != nil {
+			return nil, err
 		}
-		if !opts.DryRun {
-			node := mapGet(t.areasNode, raw)
-			mapSetScalar(node, "name", finalName)
-			if cleanDesc != nil {
-				if finalDesc != "" {
-					setDescriptionAfterName(node, finalDesc)
-				} else {
-					mapDelete(node, "description")
-				}
-			}
-			if err := t.Save(opts.Backup); err != nil {
-				return nil, err
-			}
-			if err := t.rebuildViews(); err != nil {
-				return nil, err
-			}
-			return t.areas[raw], nil
-		}
-		area.Name = finalName
-		area.Description = finalDesc
-		return area, nil
+		return t.areas[raw], nil
 	}
 
 	if cat, ok := t.GetCategory(raw); ok {
@@ -1889,120 +1830,96 @@ func (t *Taxonomy) Edit(target string, opts EditOptions) (any, error) {
 		if err != nil {
 			return nil, err
 		}
-		finalName := cat.Name
-		if cleanName != nil {
-			finalName = *cleanName
+		finalName, finalDesc := resolveEditedFields(cat.Name, cat.Description, cleanName, cleanDesc)
+		if opts.DryRun {
+			cat.Name, cat.Description = finalName, finalDesc
+			return cat, nil
 		}
-		finalDesc := cat.Description
-		if cleanDesc != nil {
-			finalDesc = *cleanDesc
+		applyMapEdit(catNode, finalName, cleanDesc)
+		if err := t.persist(opts.Backup); err != nil {
+			return nil, err
 		}
-		if !opts.DryRun {
-			mapSetScalar(catNode, "name", finalName)
-			if cleanDesc != nil {
-				if finalDesc != "" {
-					setDescriptionAfterName(catNode, finalDesc)
-				} else {
-					mapDelete(catNode, "description")
-				}
-			}
-			if err := t.Save(opts.Backup); err != nil {
-				return nil, err
-			}
-			if err := t.rebuildViews(); err != nil {
-				return nil, err
-			}
-			updated, _ := t.GetCategory(cat.CatPrefix)
-			return updated, nil
-		}
-		cat.Name = finalName
-		cat.Description = finalDesc
-		return cat, nil
+		updated, _ := t.GetCategory(cat.CatPrefix)
+		return updated, nil
 	}
 
 	entry, ok := t.Get(raw)
 	if !ok {
 		return nil, runtimeErr("Unknown JD target: '%s'", target)
 	}
-	_, catNode, err := t.findCategoryNode(entry.CatPrefix)
+	_, idsNode, idx, err := t.findIDSlot(entry, target)
 	if err != nil {
 		return nil, err
 	}
-	idsNode := mapGet(catNode, "ids")
-	parts := strings.Split(entry.JDID, ".")
-	slotStr := parts[len(parts)-1]
-	idx := findSlotIndex(idsNode, slotStr)
-	if idx < 0 {
-		return nil, runtimeErr("Could not locate key for '%s'", target)
+	finalName, finalDesc := resolveEditedFields(entry.Name, entry.Description, cleanName, cleanDesc)
+	if opts.DryRun {
+		entry.Name, entry.Description = finalName, finalDesc
+		return entry, nil
 	}
-
-	finalName := entry.Name
-	if cleanName != nil {
-		finalName = *cleanName
-	}
-	finalDesc := entry.Description
-	if cleanDesc != nil {
-		finalDesc = *cleanDesc
-	}
-	if !opts.DryRun {
-		if finalDesc != "" {
-			existing := idsNode.Content[idx+1]
-			if existing.Kind == yaml.MappingNode {
-				mapSetScalar(existing, "name", finalName)
-				setDescriptionAfterName(existing, finalDesc)
-			} else {
-				val := &yaml.Node{Kind: yaml.MappingNode, Tag: "!!map"}
-				mapAppend(val, strNode("name"), strNode(finalName))
-				mapAppend(val, strNode("description"), strNode(finalDesc))
-				idsNode.Content[idx+1] = val
-			}
+	if finalDesc != "" {
+		existing := idsNode.Content[idx+1]
+		if existing.Kind == yaml.MappingNode {
+			mapSetScalar(existing, "name", finalName)
+			setDescriptionAfterName(existing, finalDesc)
 		} else {
-			idsNode.Content[idx+1] = strNode(finalName)
+			val := &yaml.Node{Kind: yaml.MappingNode, Tag: "!!map"}
+			mapAppend(val, strNode("name"), strNode(finalName))
+			mapAppend(val, strNode("description"), strNode(finalDesc))
+			idsNode.Content[idx+1] = val
 		}
-		if err := t.Save(opts.Backup); err != nil {
-			return nil, err
-		}
-		if err := t.rebuildViews(); err != nil {
-			return nil, err
-		}
-		updated, _ := t.Get(entry.JDID)
-		return updated, nil
+	} else {
+		idsNode.Content[idx+1] = strNode(finalName)
 	}
-	entry.Name = finalName
-	entry.Description = finalDesc
-	return entry, nil
+	if err := t.persist(opts.Backup); err != nil {
+		return nil, err
+	}
+	updated, _ := t.Get(entry.JDID)
+	return updated, nil
 }
 
-// RemoveOptions configures Remove.
+func resolveEditedFields(curName, curDesc string, newName, newDesc *string) (string, string) {
+	name, desc := curName, curDesc
+	if newName != nil {
+		name = *newName
+	}
+	if newDesc != nil {
+		desc = *newDesc
+	}
+	return name, desc
+}
+
+func applyMapEdit(node *yaml.Node, finalName string, cleanDesc *string) {
+	mapSetScalar(node, "name", finalName)
+	if cleanDesc == nil {
+		return
+	}
+	if *cleanDesc != "" {
+		setDescriptionAfterName(node, *cleanDesc)
+	} else {
+		mapDelete(node, "description")
+	}
+}
+
 type RemoveOptions struct {
 	Force  bool
 	DryRun bool
 	Backup bool
 }
 
-// Remove deletes an area, category, or leaf ID.
-func (t *Taxonomy) Remove(target string, opts RemoveOptions) (any, error) {
+func (t *Taxonomy) Remove(target string, opts RemoveOptions) (Record, error) {
 	raw, err := t.stripSystem(target)
 	if err != nil {
 		return nil, err
 	}
 
 	if area, ok := t.areas[raw]; ok {
-		areaNode := mapGet(t.areasNode, raw)
-		cats := mapGet(areaNode, "categories")
-		count := 0
-		if cats != nil && cats.Kind == yaml.MappingNode {
-			count = len(cats.Content) / 2
-		}
-		if count > 0 && !opts.Force {
-			return nil, runtimeErr("Area '%s' has %d categories (pass --force to remove)", area.QualifiedRange(), count)
+		cats := mapGet(mapGet(t.areasNode, raw), "categories")
+		if count := mapLen(cats); count > 0 && !opts.Force {
+			return nil, runtimeErr("Area '%s' has %d categories (pass --force to remove)", area.ID(), count)
 		}
 		if !opts.DryRun {
 			mapDelete(t.areasNode, raw)
-			if err := t.Save(opts.Backup); err != nil {
-				return nil, err
-			}
-			if err := t.rebuildViews(); err != nil {
+			if err := t.persist(opts.Backup); err != nil {
 				return nil, err
 			}
 		}
@@ -2014,22 +1931,12 @@ func (t *Taxonomy) Remove(target string, opts RemoveOptions) (any, error) {
 		if err != nil {
 			return nil, err
 		}
-		idsNode := mapGet(catNode, "ids")
-		count := 0
-		if idsNode != nil && idsNode.Kind == yaml.MappingNode {
-			count = len(idsNode.Content) / 2
-		}
-		if count > 0 && !opts.Force {
-			return nil, runtimeErr("Category '%s' has %d IDs (pass --force to remove)", cat.QualifiedPrefix(), count)
+		if count := mapLen(mapGet(catNode, "ids")); count > 0 && !opts.Force {
+			return nil, runtimeErr("Category '%s' has %d IDs (pass --force to remove)", cat.ID(), count)
 		}
 		if !opts.DryRun {
-			areaNode := mapGet(t.areasNode, cat.AreaRange)
-			catsNode := mapGet(areaNode, "categories")
-			mapDelete(catsNode, cat.RawKey)
-			if err := t.Save(opts.Backup); err != nil {
-				return nil, err
-			}
-			if err := t.rebuildViews(); err != nil {
+			mapDelete(mapGet(mapGet(t.areasNode, cat.AreaRange), "categories"), cat.RawKey)
+			if err := t.persist(opts.Backup); err != nil {
 				return nil, err
 			}
 		}
@@ -2040,33 +1947,21 @@ func (t *Taxonomy) Remove(target string, opts RemoveOptions) (any, error) {
 	if !ok {
 		return nil, runtimeErr("Unknown JD target: '%s'", target)
 	}
-	_, catNode, err := t.findCategoryNode(entry.CatPrefix)
+	catNode, idsNode, idx, err := t.findIDSlot(entry, target)
 	if err != nil {
 		return nil, err
-	}
-	idsNode := mapGet(catNode, "ids")
-	parts := strings.Split(entry.JDID, ".")
-	slotStr := parts[len(parts)-1]
-	idx := findSlotIndex(idsNode, slotStr)
-	if idx < 0 {
-		return nil, runtimeErr("Could not locate key for '%s'", target)
 	}
 	if !opts.DryRun {
 		idsNode.Content = append(idsNode.Content[:idx], idsNode.Content[idx+2:]...)
 		if len(idsNode.Content) == 0 {
 			mapDelete(catNode, "ids")
 		}
-		if err := t.Save(opts.Backup); err != nil {
-			return nil, err
-		}
-		if err := t.rebuildViews(); err != nil {
+		if err := t.persist(opts.Backup); err != nil {
 			return nil, err
 		}
 	}
 	return entry, nil
 }
-
-// --- Pure text rendering ---
 
 type scopedArea struct {
 	Area AreaRecord
@@ -2110,30 +2005,15 @@ func (t *Taxonomy) RenderIndented(scope string) (string, error) {
 	}
 	var lines []string
 	for _, g := range groups {
-		aLine := g.Area.QualifiedRange() + " " + g.Area.Name
-		if g.Area.Description != "" {
-			aLine += " - " + g.Area.Description
-		}
-		lines = append(lines, aLine)
+		lines = append(lines, appendSuffix(g.Area.ID()+" "+g.Area.Name, " - ", g.Area.Description))
 		for _, cat := range g.Cats {
-			cLine := "  " + cat.QualifiedPrefix() + " " + cat.Name
-			if cat.Description != "" {
-				cLine += " - " + cat.Description
-			}
-			lines = append(lines, cLine)
+			lines = append(lines, appendSuffix("  "+cat.ID()+" "+cat.Name, " - ", cat.Description))
 			entries, _ := t.Entries(cat.CatPrefix)
 			for _, e := range entries {
-				if e.IsCategoryOnly {
+				if e.IsCategoryOnly || (onlyEntry != nil && e.JDID != onlyEntry.JDID) {
 					continue
 				}
-				if onlyEntry != nil && e.JDID != onlyEntry.JDID {
-					continue
-				}
-				eLine := "    " + e.QualifiedID() + " " + e.Name
-				if e.Description != "" {
-					eLine += " - " + e.Description
-				}
-				lines = append(lines, eLine)
+				lines = append(lines, appendSuffix("    "+e.ID()+" "+e.Name, " - ", e.Description))
 			}
 		}
 	}
@@ -2150,33 +2030,25 @@ func (t *Taxonomy) RenderMarkdown(scope string) (string, error) {
 	}
 	var lines []string
 	for _, g := range groups {
-		lines = append(lines, "\n# "+g.Area.QualifiedRange()+" "+g.Area.Name)
+		lines = append(lines, "\n# "+g.Area.ID()+" "+g.Area.Name)
 		if g.Area.Description != "" {
 			lines = append(lines, g.Area.Description)
 		}
 		for _, cat := range g.Cats {
-			if cat.HasIDs {
-				lines = append(lines, "## "+cat.QualifiedPrefix()+" "+cat.Name)
-				if cat.Description != "" {
-					lines = append(lines, cat.Description)
+			if !cat.HasIDs {
+				lines = append(lines, appendSuffix("- "+cat.ID()+" "+cat.Name, ": ", cat.Description))
+				continue
+			}
+			lines = append(lines, "## "+cat.ID()+" "+cat.Name)
+			if cat.Description != "" {
+				lines = append(lines, cat.Description)
+			}
+			entries, _ := t.Entries(cat.CatPrefix)
+			for _, e := range entries {
+				if onlyEntry != nil && e.JDID != onlyEntry.JDID {
+					continue
 				}
-				entries, _ := t.Entries(cat.CatPrefix)
-				for _, e := range entries {
-					if onlyEntry != nil && e.JDID != onlyEntry.JDID {
-						continue
-					}
-					eLine := "- " + e.QualifiedID() + " " + e.Name
-					if e.Description != "" {
-						eLine += ": " + e.Description
-					}
-					lines = append(lines, eLine)
-				}
-			} else {
-				cLine := "- " + cat.QualifiedPrefix() + " " + cat.Name
-				if cat.Description != "" {
-					cLine += ": " + cat.Description
-				}
-				lines = append(lines, cLine)
+				lines = append(lines, appendSuffix("- "+e.ID()+" "+e.Name, ": ", e.Description))
 			}
 		}
 	}
@@ -2187,10 +2059,36 @@ func (t *Taxonomy) RenderMarkdown(scope string) (string, error) {
 	return joined + "\n", nil
 }
 
-// --- YAML AST helpers ---
+func appendSuffix(base, sep, extra string) string {
+	if extra == "" {
+		return base
+	}
+	return base + sep + extra
+}
+
+func trimOpt(s *string) string {
+	if s == nil {
+		return ""
+	}
+	return strings.TrimSpace(*s)
+}
+
+func lastDotPart(s string) string {
+	if idx := strings.LastIndexByte(s, '.'); idx >= 0 {
+		return s[idx+1:]
+	}
+	return s
+}
 
 func strNode(val string) *yaml.Node {
 	return &yaml.Node{Kind: yaml.ScalarNode, Tag: "!!str", Value: val}
+}
+
+func mapLen(m *yaml.Node) int {
+	if m == nil || m.Kind != yaml.MappingNode {
+		return 0
+	}
+	return len(m.Content) / 2
 }
 
 func mapGet(m *yaml.Node, key string) *yaml.Node {
@@ -2279,8 +2177,7 @@ func makeKeyNode(existing *yaml.Node, catPrefix string) *yaml.Node {
 	if strings.Contains(catPrefix, ".") {
 		return strNode(catPrefix)
 	}
-	useStr := false
-	useQuoted := false
+	useStr, useQuoted := false, false
 	if existing != nil && existing.Kind == yaml.MappingNode {
 		for i := 0; i+1 < len(existing.Content); i += 2 {
 			k := existing.Content[i]
@@ -2298,22 +2195,19 @@ func makeKeyNode(existing *yaml.Node, catPrefix string) *yaml.Node {
 	if useStr {
 		return strNode(catPrefix)
 	}
-	n, err := strconv.Atoi(catPrefix)
-	if err == nil {
+	if n, err := strconv.Atoi(catPrefix); err == nil {
 		return &yaml.Node{Kind: yaml.ScalarNode, Tag: "!!int", Value: strconv.Itoa(n)}
 	}
 	return strNode(catPrefix)
 }
 
 func makeSlotKeyNode(existing *yaml.Node, slot int) *yaml.Node {
-	useQuoted := false
-	usePadded := false
+	useQuoted, usePadded := false, false
 	if existing != nil && existing.Kind == yaml.MappingNode {
 		for i := 0; i+1 < len(existing.Content); i += 2 {
 			k := existing.Content[i]
 			if k.Style == yaml.DoubleQuotedStyle {
-				useQuoted = true
-				usePadded = true
+				useQuoted, usePadded = true, true
 			} else if len(k.Value) >= 2 && k.Value[0] == '0' {
 				usePadded = true
 			}

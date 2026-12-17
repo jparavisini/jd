@@ -1,4 +1,3 @@
-// Package cli implements the Unix command-line interface for jd.
 package cli
 
 import (
@@ -16,10 +15,9 @@ import (
 )
 
 type options struct {
-	command string
-	args    []string
-
-	// Global flags
+	command      string
+	args         []string
+	usedFlags    []string
 	configPath   string
 	indexPath    string
 	rootDir      string
@@ -32,27 +30,24 @@ type options struct {
 	showHelp     bool
 	showVersion  bool
 	showSkill    bool
-
-	// Subcommand flags
-	systems    bool
-	areas      bool
-	categories bool
-	allSystems bool
-	format     string
-	limit      int
-	hasLimit   bool
-	existsOnly bool
-	missOnly   bool
-	nullSep    bool
-	explicitID string
-	name       string
-	hasName    bool
-	desc       string
-	hasDesc    bool
-	isArea     bool
-	force      bool
-	dryRun     bool
-	backup     bool
+	systems      bool
+	areas        bool
+	categories   bool
+	allSystems   bool
+	format       string
+	limit        int
+	existsOnly   bool
+	missOnly     bool
+	nullSep      bool
+	explicitID   string
+	name         string
+	hasName      bool
+	desc         string
+	hasDesc      bool
+	isArea       bool
+	force        bool
+	dryRun       bool
+	backup       bool
 }
 
 const rootUsage = `usage: jd [-h] [--config PATH] [--index PATH|-] [--root DIR]
@@ -95,16 +90,23 @@ var subUsage = map[string]string{
 	"rm":     "usage: jd rm <target> [--force] [--dry-run] [--backup] [global flags]\n",
 }
 
+var commandFlags = map[string]map[string]bool{
+	"ls":     {"--systems": true, "--areas": true, "--categories": true, "--all": true, "--format": true},
+	"search": {"--all": true, "--limit": true},
+	"path":   {"--exists": true, "--missing": true, "-0": true, "--null": true},
+	"next":   {},
+	"add":    {"--id": true, "--desc": true, "--description": true, "--area": true, "--dry-run": true, "--backup": true},
+	"edit":   {"--name": true, "--desc": true, "--description": true, "--dry-run": true, "--backup": true},
+	"rm":     {"--force": true, "--dry-run": true, "--backup": true},
+}
+
 func isTTY(v any) bool {
 	f, ok := v.(*os.File)
 	if !ok {
 		return false
 	}
 	info, err := f.Stat()
-	if err != nil {
-		return false
-	}
-	return (info.Mode() & os.ModeCharDevice) != 0
+	return err == nil && (info.Mode()&os.ModeCharDevice) != 0
 }
 
 func outputMode(o options, out io.Writer) string {
@@ -127,23 +129,22 @@ func emitError(errOut io.Writer, msg string, asJSON bool, code int) int {
 	return code
 }
 
-func emitJSON(out io.Writer, payload any, quiet bool) int {
-	if !quiet {
-		b, _ := json.MarshalIndent(payload, "", "  ")
-		fmt.Fprintln(out, string(b))
+func emitJSON(out io.Writer, payload any, quiet bool) {
+	if quiet {
+		return
 	}
-	return 0
+	b, _ := json.MarshalIndent(payload, "", "  ")
+	fmt.Fprintln(out, string(b))
 }
 
-func emitText(out io.Writer, text string, quiet bool, ensureNewline bool) int {
+func emitText(out io.Writer, text string, quiet, ensureNewline bool) {
 	if quiet || text == "" {
-		return 0
+		return
 	}
 	io.WriteString(out, text)
 	if ensureNewline && !strings.HasSuffix(text, "\n") {
 		io.WriteString(out, "\n")
 	}
-	return 0
 }
 
 func parseArgs(argv []string) (options, error) {
@@ -184,17 +185,7 @@ func parseArgs(argv []string) (options, error) {
 			continue
 		}
 
-		name := arg
-		inlineVal := ""
-		hasInline := false
-		if strings.HasPrefix(arg, "--") {
-			if eq := strings.IndexByte(arg, '='); eq >= 0 {
-				name = arg[:eq]
-				inlineVal = arg[eq+1:]
-				hasInline = true
-			}
-		}
-
+		name, inlineVal, hasInline := splitFlag(arg)
 		switch name {
 		case "-h", "--help":
 			o.showHelp = true
@@ -241,18 +232,23 @@ func parseArgs(argv []string) (options, error) {
 			o.system = v
 		case "--systems":
 			o.systems = true
+			o.usedFlags = append(o.usedFlags, name)
 		case "--areas":
 			o.areas = true
+			o.usedFlags = append(o.usedFlags, name)
 		case "--categories":
 			o.categories = true
+			o.usedFlags = append(o.usedFlags, name)
 		case "--all":
 			o.allSystems = true
+			o.usedFlags = append(o.usedFlags, name)
 		case "--format":
 			v, err := needVal(name, hasInline, inlineVal, &i)
 			if err != nil {
 				return o, err
 			}
 			o.format = v
+			o.usedFlags = append(o.usedFlags, name)
 		case "--limit":
 			v, err := needVal(name, hasInline, inlineVal, &i)
 			if err != nil {
@@ -263,19 +259,23 @@ func parseArgs(argv []string) (options, error) {
 				return o, &taxonomy.UsageError{Msg: fmt.Sprintf("Invalid --limit value: '%s'", v)}
 			}
 			o.limit = n
-			o.hasLimit = true
+			o.usedFlags = append(o.usedFlags, name)
 		case "--exists":
 			o.existsOnly = true
+			o.usedFlags = append(o.usedFlags, name)
 		case "--missing":
 			o.missOnly = true
+			o.usedFlags = append(o.usedFlags, name)
 		case "-0", "--null":
 			o.nullSep = true
+			o.usedFlags = append(o.usedFlags, name)
 		case "--id":
 			v, err := needVal(name, hasInline, inlineVal, &i)
 			if err != nil {
 				return o, err
 			}
 			o.explicitID = v
+			o.usedFlags = append(o.usedFlags, name)
 		case "--name":
 			v, err := needVal(name, hasInline, inlineVal, &i)
 			if err != nil {
@@ -283,6 +283,7 @@ func parseArgs(argv []string) (options, error) {
 			}
 			o.name = v
 			o.hasName = true
+			o.usedFlags = append(o.usedFlags, name)
 		case "--desc", "--description":
 			v, err := needVal(name, hasInline, inlineVal, &i)
 			if err != nil {
@@ -290,14 +291,19 @@ func parseArgs(argv []string) (options, error) {
 			}
 			o.desc = v
 			o.hasDesc = true
+			o.usedFlags = append(o.usedFlags, name)
 		case "--area":
 			o.isArea = true
+			o.usedFlags = append(o.usedFlags, name)
 		case "--force":
 			o.force = true
+			o.usedFlags = append(o.usedFlags, name)
 		case "--dry-run":
 			o.dryRun = true
+			o.usedFlags = append(o.usedFlags, name)
 		case "--backup":
 			o.backup = true
+			o.usedFlags = append(o.usedFlags, name)
 		default:
 			return o, &taxonomy.UsageError{Msg: fmt.Sprintf("Unknown flag: '%s'", name)}
 		}
@@ -307,7 +313,28 @@ func parseArgs(argv []string) (options, error) {
 	return o, nil
 }
 
-// Run executes the jd CLI and returns its POSIX exit code (0, 1, or 2).
+func splitFlag(arg string) (string, string, bool) {
+	if strings.HasPrefix(arg, "--") {
+		if eq := strings.IndexByte(arg, '='); eq >= 0 {
+			return arg[:eq], arg[eq+1:], true
+		}
+	}
+	return arg, "", false
+}
+
+func validateCommandFlags(o options) error {
+	if o.asJSON && o.plain {
+		return &taxonomy.UsageError{Msg: "--json and --plain cannot be used together"}
+	}
+	allowed := commandFlags[o.command]
+	for _, f := range o.usedFlags {
+		if !allowed[f] {
+			return &taxonomy.UsageError{Msg: fmt.Sprintf("Unknown flag '%s' for command '%s'", f, o.command)}
+		}
+	}
+	return nil
+}
+
 func Run(argv []string, in io.Reader, out, errOut io.Writer, version string) int {
 	o, err := parseArgs(argv)
 	if err != nil {
@@ -331,6 +358,9 @@ func Run(argv []string, in io.Reader, out, errOut io.Writer, version string) int
 	}
 	if o.command == "" {
 		return emitError(errOut, "Missing command (use --help for usage)", o.asJSON, 2)
+	}
+	if err := validateCommandFlags(o); err != nil {
+		return handleErr(errOut, err, o.asJSON)
 	}
 
 	mode := outputMode(o, out)
@@ -396,6 +426,28 @@ func handleErr(errOut io.Writer, err error, asJSON bool) int {
 	return emitError(errOut, err.Error(), asJSON, 1)
 }
 
+func resolveLsFormat(o options, mode string) (string, error) {
+	if o.format == "" {
+		switch mode {
+		case "json":
+			return "json", nil
+		case "plain":
+			return "tsv", nil
+		default:
+			return "table", nil
+		}
+	}
+	switch o.format {
+	case "table", "tsv", "indented", "markdown", "json":
+	default:
+		return "", &taxonomy.UsageError{Msg: fmt.Sprintf("Invalid --format '%s' (expected table, tsv, indented, markdown, json)", o.format)}
+	}
+	if mode == "json" && o.format != "json" {
+		return "", &taxonomy.UsageError{Msg: "--json conflicts with --format"}
+	}
+	return o.format, nil
+}
+
 func cmdLs(o options, reg *taxonomy.Registry, mode string, out io.Writer) error {
 	if len(o.args) > 1 {
 		return &taxonomy.UsageError{Msg: "ls takes at most one positional scope"}
@@ -404,234 +456,192 @@ func cmdLs(o options, reg *taxonomy.Registry, mode string, out io.Writer) error 
 	if len(o.args) == 1 {
 		scope = o.args[0]
 	}
-
-	views := 0
-	for _, b := range []bool{o.systems, o.areas, o.categories} {
-		if b {
-			views++
-		}
-	}
-	if views > 1 {
+	if countTrue(o.systems, o.areas, o.categories) > 1 {
 		return &taxonomy.UsageError{Msg: "--systems, --areas, and --categories cannot be used together"}
 	}
-	if o.allSystems && scope != "" {
-		return &taxonomy.UsageError{Msg: "--all cannot be combined with a positional scope"}
+	fmtMode, err := resolveLsFormat(o, mode)
+	if err != nil {
+		return err
 	}
-	if o.allSystems && o.system != "" {
-		return &taxonomy.UsageError{Msg: "--all cannot be combined with --system"}
-	}
-
-	fmtMode := o.format
-	if fmtMode == "" {
-		switch mode {
-		case "json":
-			fmtMode = "json"
-		case "plain":
-			fmtMode = "tsv"
-		default:
-			fmtMode = "table"
-		}
-	} else {
-		switch fmtMode {
-		case "table", "tsv", "indented", "markdown", "json":
-		default:
-			return &taxonomy.UsageError{Msg: fmt.Sprintf("Invalid --format '%s' (expected table, tsv, indented, markdown, json)", fmtMode)}
-		}
-		if mode == "json" && fmtMode != "json" {
-			return &taxonomy.UsageError{Msg: "--json conflicts with --format"}
-		}
-	}
-
 	if o.systems {
+		if scope != "" || o.allSystems || o.system != "" {
+			return &taxonomy.UsageError{Msg: "--systems cannot be combined with scope, --system, or --all"}
+		}
 		if fmtMode == "indented" || fmtMode == "markdown" {
 			return &taxonomy.UsageError{Msg: fmt.Sprintf("--format %s cannot be combined with --systems", fmtMode)}
 		}
-		var rows []map[string]any
-		var lines []string
-		for _, cfg := range reg.SystemConfigs() {
-			tax, err := reg.GetTaxonomy(cfg.System)
-			if err != nil {
-				return err
-			}
-			name := tax.SystemName
-			if name == "" {
-				name = cfg.Name
-			}
-			idxStr := tax.IndexPath
-			if idxStr == "" {
-				idxStr = "-"
-			}
-			isDef := cfg.System == reg.ActiveKey
-			rows = append(rows, map[string]any{
-				"system":    tax.System,
-				"name":      name,
-				"default":   isDef,
-				"index":     idxStr,
-				"root":      tax.Root,
-				"separator": tax.Separator,
-			})
-			if fmtMode == "tsv" {
-				lines = append(lines, fmt.Sprintf("%s\t%s\t%s\t%s", tax.System, name, idxStr, tax.Root))
-			} else {
-				sysLabel := tax.System
-				if sysLabel == "" {
-					sysLabel = "(default)"
-				}
-				nameLabel := name
-				if nameLabel == "" {
-					nameLabel = "-"
-				}
-				star := ""
-				if isDef {
-					star = "  *"
-				}
-				lines = append(lines, fmt.Sprintf("%-10s %-16s %s%s", sysLabel, nameLabel, idxStr, star))
-			}
-		}
-		if fmtMode == "json" {
-			emitJSON(out, map[string]any{"systems": rows}, o.quiet)
-			return nil
-		}
-		emitText(out, strings.Join(lines, "\n"), o.quiet, true)
-		return nil
+		return emitSystems(out, reg, fmtMode, o.quiet)
 	}
 
-	type lsTarget struct {
-		tax   *taxonomy.Taxonomy
-		scope string
+	targets, err := reg.Targets(scope, o.system, o.allSystems)
+	if err != nil {
+		return err
 	}
-	var targets []lsTarget
-	if o.allSystems {
-		allTax, err := reg.AllTaxonomies()
-		if err != nil {
-			return err
-		}
-		for _, tax := range allTax {
-			targets = append(targets, lsTarget{tax: tax})
-		}
-	} else if scope != "" {
-		tax, local, err := reg.Route(scope, o.system)
-		if err != nil {
-			return err
-		}
-		targets = []lsTarget{{tax: tax, scope: local}}
-	} else {
-		tax, err := reg.GetTaxonomy(o.system)
-		if err != nil {
-			return err
-		}
-		targets = []lsTarget{{tax: tax}}
-	}
-
 	if fmtMode == "indented" || fmtMode == "markdown" {
 		if o.areas || o.categories {
 			return &taxonomy.UsageError{Msg: fmt.Sprintf("--format %s cannot be combined with --areas or --categories", fmtMode)}
 		}
-		var chunks []string
-		for _, tgt := range targets {
-			var rendered string
-			var err error
-			if fmtMode == "indented" {
-				rendered, err = tgt.tax.RenderIndented(tgt.scope)
-			} else {
-				rendered, err = tgt.tax.RenderMarkdown(tgt.scope)
-			}
-			if err != nil {
-				return err
-			}
-			if trimmed := strings.TrimRight(rendered, "\n"); trimmed != "" {
-				chunks = append(chunks, trimmed)
-			}
-		}
-		if len(chunks) > 0 {
-			emitText(out, strings.Join(chunks, "\n\n")+"\n", o.quiet, false)
-		}
-		return nil
+		return emitRendered(out, targets, fmtMode, o.quiet)
 	}
-
 	if o.areas {
-		var items []taxonomy.AreaRecord
-		for _, tgt := range targets {
-			if tgt.scope != "" {
-				a, ok := tgt.tax.GetArea(tgt.scope)
-				if !ok {
-					return &taxonomy.Error{Msg: fmt.Sprintf("Unknown area: '%s'", scope)}
-				}
-				items = append(items, a)
-			} else {
-				items = append(items, tgt.tax.Areas()...)
-			}
-		}
-		if fmtMode == "json" {
-			maps := make([]map[string]any, len(items))
-			for i, a := range items {
-				maps[i] = a.ToMap()
-			}
-			emitJSON(out, map[string]any{"areas": maps}, o.quiet)
-			return nil
-		}
-		lines := make([]string, len(items))
-		for i, a := range items {
-			if fmtMode == "tsv" {
-				lines[i] = fmt.Sprintf("%s\t%s\t%s", a.QualifiedRange(), a.Name, a.Description)
-			} else {
-				lines[i] = fmt.Sprintf("%s  %s%s", a.QualifiedRange(), a.Name, descSuffix(a.Description))
-			}
-		}
-		emitText(out, strings.Join(lines, "\n"), o.quiet, true)
-		return nil
+		return emitAreas(out, targets, scope, fmtMode, o.quiet)
 	}
-
 	if o.categories {
-		var cats []taxonomy.CategoryRecord
-		for _, tgt := range targets {
-			c, err := tgt.tax.Categories(tgt.scope)
-			if err != nil {
-				return err
-			}
-			cats = append(cats, c...)
-		}
-		if fmtMode == "json" {
-			maps := make([]map[string]any, len(cats))
-			for i, c := range cats {
-				maps[i] = c.ToMap()
-			}
-			emitJSON(out, map[string]any{"categories": maps}, o.quiet)
-			return nil
-		}
-		lines := make([]string, len(cats))
-		for i, c := range cats {
-			if fmtMode == "tsv" {
-				lines[i] = fmt.Sprintf("%s\t%s\t%s\t%t\t%s", c.QualifiedPrefix(), c.Name, c.AreaRange, c.HasIDs, c.Description)
-			} else {
-				catOnly := ""
-				if !c.HasIDs {
-					catOnly = " (category-only)"
-				}
-				lines[i] = fmt.Sprintf("%-10s %s%s  [%s %s]%s", c.QualifiedPrefix(), c.Name, catOnly, c.AreaRange, c.AreaName, descSuffix(c.Description))
-			}
-		}
-		emitText(out, strings.Join(lines, "\n"), o.quiet, true)
-		return nil
+		return emitCategories(out, targets, fmtMode, o.quiet)
 	}
-
 	var entries []taxonomy.Entry
 	for _, tgt := range targets {
-		es, err := tgt.tax.Entries(tgt.scope)
+		es, err := tgt.Taxonomy.Entries(tgt.Scope)
 		if err != nil {
 			return err
 		}
 		entries = append(entries, es...)
 	}
 	if fmtMode == "json" {
-		maps := make([]map[string]any, len(entries))
-		for i, e := range entries {
-			maps[i] = e.ToMap()
-		}
-		emitJSON(out, map[string]any{"entries": maps}, o.quiet)
+		emitJSON(out, map[string]any{"entries": entriesToMaps(entries)}, o.quiet)
 		return nil
 	}
 	emitEntries(out, entries, fmtMode == "tsv", o.quiet)
+	return nil
+}
+
+func emitSystems(out io.Writer, reg *taxonomy.Registry, fmtMode string, quiet bool) error {
+	var rows []map[string]any
+	var lines []string
+	for _, cfg := range reg.SystemConfigs() {
+		tax, err := reg.GetTaxonomy(cfg.System)
+		if err != nil {
+			return err
+		}
+		name := tax.SystemName
+		if name == "" {
+			name = cfg.Name
+		}
+		idxStr := tax.IndexPath
+		if idxStr == "" {
+			idxStr = "-"
+		}
+		isDef := cfg.System == reg.ActiveKey
+		rows = append(rows, map[string]any{
+			"system":    tax.System,
+			"name":      name,
+			"default":   isDef,
+			"index":     idxStr,
+			"root":      tax.Root,
+			"separator": tax.Separator,
+		})
+		if fmtMode == "tsv" {
+			lines = append(lines, fmt.Sprintf("%s\t%s\t%s\t%s", tax.System, name, idxStr, tax.Root))
+			continue
+		}
+		sysLabel, nameLabel, star := tax.System, name, ""
+		if sysLabel == "" {
+			sysLabel = "(default)"
+		}
+		if nameLabel == "" {
+			nameLabel = "-"
+		}
+		if isDef {
+			star = "  *"
+		}
+		lines = append(lines, fmt.Sprintf("%-10s %-16s %s%s", sysLabel, nameLabel, idxStr, star))
+	}
+	if fmtMode == "json" {
+		emitJSON(out, map[string]any{"systems": rows}, quiet)
+		return nil
+	}
+	emitText(out, strings.Join(lines, "\n"), quiet, true)
+	return nil
+}
+
+func emitRendered(out io.Writer, targets []taxonomy.ScopedTaxonomy, fmtMode string, quiet bool) error {
+	var chunks []string
+	for _, tgt := range targets {
+		var (
+			rendered string
+			err      error
+		)
+		if fmtMode == "indented" {
+			rendered, err = tgt.Taxonomy.RenderIndented(tgt.Scope)
+		} else {
+			rendered, err = tgt.Taxonomy.RenderMarkdown(tgt.Scope)
+		}
+		if err != nil {
+			return err
+		}
+		if trimmed := strings.TrimRight(rendered, "\n"); trimmed != "" {
+			chunks = append(chunks, trimmed)
+		}
+	}
+	if len(chunks) > 0 {
+		emitText(out, strings.Join(chunks, "\n\n")+"\n", quiet, false)
+	}
+	return nil
+}
+
+func emitAreas(out io.Writer, targets []taxonomy.ScopedTaxonomy, rawScope, fmtMode string, quiet bool) error {
+	var items []taxonomy.AreaRecord
+	for _, tgt := range targets {
+		if tgt.Scope != "" {
+			a, ok := tgt.Taxonomy.GetArea(tgt.Scope)
+			if !ok {
+				return &taxonomy.Error{Msg: fmt.Sprintf("Unknown area: '%s'", rawScope)}
+			}
+			items = append(items, a)
+		} else {
+			items = append(items, tgt.Taxonomy.Areas()...)
+		}
+	}
+	if fmtMode == "json" {
+		maps := make([]map[string]any, len(items))
+		for i, a := range items {
+			maps[i] = a.ToMap()
+		}
+		emitJSON(out, map[string]any{"areas": maps}, quiet)
+		return nil
+	}
+	lines := make([]string, len(items))
+	for i, a := range items {
+		if fmtMode == "tsv" {
+			lines[i] = fmt.Sprintf("%s\t%s\t%s", a.ID(), a.Name, a.Description)
+		} else {
+			lines[i] = fmt.Sprintf("%s  %s%s", a.ID(), a.Name, descSuffix(a.Description))
+		}
+	}
+	emitText(out, strings.Join(lines, "\n"), quiet, true)
+	return nil
+}
+
+func emitCategories(out io.Writer, targets []taxonomy.ScopedTaxonomy, fmtMode string, quiet bool) error {
+	var cats []taxonomy.CategoryRecord
+	for _, tgt := range targets {
+		c, err := tgt.Taxonomy.Categories(tgt.Scope)
+		if err != nil {
+			return err
+		}
+		cats = append(cats, c...)
+	}
+	if fmtMode == "json" {
+		maps := make([]map[string]any, len(cats))
+		for i, c := range cats {
+			maps[i] = c.ToMap()
+		}
+		emitJSON(out, map[string]any{"categories": maps}, quiet)
+		return nil
+	}
+	lines := make([]string, len(cats))
+	for i, c := range cats {
+		if fmtMode == "tsv" {
+			lines[i] = fmt.Sprintf("%s\t%s\t%s\t%t\t%s", c.ID(), c.Name, c.AreaRange, c.HasIDs, c.Description)
+			continue
+		}
+		catOnly := ""
+		if !c.HasIDs {
+			catOnly = " (category-only)"
+		}
+		lines[i] = fmt.Sprintf("%-10s %s%s  [%s %s]%s", c.ID(), c.Name, catOnly, c.AreaRange, c.AreaName, descSuffix(c.Description))
+	}
+	emitText(out, strings.Join(lines, "\n"), quiet, true)
 	return nil
 }
 
@@ -660,11 +670,7 @@ func cmdSearch(o options, reg *taxonomy.Registry, mode string, out io.Writer) er
 		return err
 	}
 	if mode == "json" {
-		maps := make([]map[string]any, len(matches))
-		for i, e := range matches {
-			maps[i] = e.ToMap()
-		}
-		emitJSON(out, map[string]any{"query": query, "entries": maps}, o.quiet)
+		emitJSON(out, map[string]any{"query": query, "entries": entriesToMaps(matches)}, o.quiet)
 		return nil
 	}
 	emitEntries(out, matches, mode == "plain", o.quiet)
@@ -688,20 +694,9 @@ func cmdPath(o options, reg *taxonomy.Registry, mode string, in io.Reader, out i
 		if isTTY(in) {
 			return &taxonomy.UsageError{Msg: "Provide one or more JD targets, or pipe them on stdin"}
 		}
-		targets = nil
-		scanner := bufio.NewScanner(in)
-		for scanner.Scan() {
-			line := strings.TrimSpace(scanner.Text())
-			if line == "" {
-				continue
-			}
-			firstCol := strings.SplitN(line, "\t", 2)[0]
-			fields := strings.Fields(firstCol)
-			if len(fields) > 0 {
-				targets = append(targets, fields[0])
-			}
-		}
-		if err := scanner.Err(); err != nil {
+		var err error
+		targets, err = readStdinTargets(in)
+		if err != nil {
 			return err
 		}
 	}
@@ -719,10 +714,7 @@ func cmdPath(o options, reg *taxonomy.Registry, mode string, in io.Reader, out i
 		}
 		info, statErr := os.Stat(resolved)
 		exists := statErr == nil && info.IsDir()
-		if o.existsOnly && !exists {
-			continue
-		}
-		if o.missOnly && exists {
+		if (o.existsOnly && !exists) || (o.missOnly && exists) {
 			continue
 		}
 		records = append(records, map[string]any{
@@ -754,6 +746,22 @@ func cmdPath(o options, reg *taxonomy.Registry, mode string, in io.Reader, out i
 	}
 	emitText(out, strings.Join(paths, "\n"), o.quiet, true)
 	return nil
+}
+
+func readStdinTargets(in io.Reader) ([]string, error) {
+	var targets []string
+	scanner := bufio.NewScanner(in)
+	for scanner.Scan() {
+		line := strings.TrimSpace(scanner.Text())
+		if line == "" {
+			continue
+		}
+		firstCol := strings.SplitN(line, "\t", 2)[0]
+		if fields := strings.Fields(firstCol); len(fields) > 0 {
+			targets = append(targets, fields[0])
+		}
+	}
+	return targets, scanner.Err()
 }
 
 func cmdNext(o options, reg *taxonomy.Registry, mode string, out io.Writer) error {
@@ -795,7 +803,7 @@ func cmdAdd(o options, reg *taxonomy.Registry, mode string, out io.Writer) error
 		Backup:      o.backup,
 	}
 
-	var created any
+	var created taxonomy.Record
 	if o.isArea {
 		if o.explicitID != "" {
 			return &taxonomy.UsageError{Msg: "--id cannot be used with --area"}
@@ -809,13 +817,13 @@ func cmdAdd(o options, reg *taxonomy.Registry, mode string, out io.Writer) error
 	}
 	if mode == "json" {
 		emitJSON(out, map[string]any{
-			"added":   recordMap(created),
+			"added":   created.ToMap(),
 			"index":   tax.IndexPath,
 			"dry_run": o.dryRun,
 		}, o.quiet)
 		return nil
 	}
-	emitText(out, recordID(created), o.quiet, true)
+	emitText(out, created.ID(), o.quiet, true)
 	return nil
 }
 
@@ -845,18 +853,17 @@ func cmdEdit(o options, reg *taxonomy.Registry, mode string, out io.Writer) erro
 	}
 	if mode == "json" {
 		emitJSON(out, map[string]any{
-			"updated": recordMap(updated),
+			"updated": updated.ToMap(),
 			"index":   tax.IndexPath,
 			"dry_run": o.dryRun,
 		}, o.quiet)
 		return nil
 	}
-	id, name, desc := recordFields(updated)
 	if mode == "plain" {
-		emitText(out, fmt.Sprintf("%s\t%s\t%s", id, name, desc), o.quiet, true)
+		emitText(out, fmt.Sprintf("%s\t%s\t%s", updated.ID(), updated.Title(), updated.Desc()), o.quiet, true)
 		return nil
 	}
-	emitText(out, fmt.Sprintf("%s  %s%s", id, name, descSuffix(desc)), o.quiet, true)
+	emitText(out, fmt.Sprintf("%s  %s%s", updated.ID(), updated.Title(), descSuffix(updated.Desc())), o.quiet, true)
 	return nil
 }
 
@@ -878,23 +885,31 @@ func cmdRm(o options, reg *taxonomy.Registry, mode string, out io.Writer) error 
 	}
 	if mode == "json" {
 		emitJSON(out, map[string]any{
-			"removed": recordMap(removed),
+			"removed": removed.ToMap(),
 			"index":   tax.IndexPath,
 			"dry_run": o.dryRun,
 		}, o.quiet)
 		return nil
 	}
-	emitText(out, recordID(removed), o.quiet, true)
+	emitText(out, removed.ID(), o.quiet, true)
 	return nil
+}
+
+func entriesToMaps(entries []taxonomy.Entry) []map[string]any {
+	maps := make([]map[string]any, len(entries))
+	for i, e := range entries {
+		maps[i] = e.ToMap()
+	}
+	return maps
 }
 
 func emitEntries(out io.Writer, entries []taxonomy.Entry, asTSV, quiet bool) {
 	lines := make([]string, len(entries))
 	for i, e := range entries {
 		if asTSV {
-			lines[i] = fmt.Sprintf("%s\t%s\t%s\t%s\t%s", e.QualifiedID(), e.Name, e.CatPrefix, e.AreaRange, e.Description)
+			lines[i] = fmt.Sprintf("%s\t%s\t%s\t%s\t%s", e.ID(), e.Name, e.CatPrefix, e.AreaRange, e.Description)
 		} else {
-			lines[i] = fmt.Sprintf("%-10s %s  (%s / %s %s)%s", e.QualifiedID(), e.Name, e.AreaRange, e.CatPrefix, e.CatName, descSuffix(e.Description))
+			lines[i] = fmt.Sprintf("%-10s %s  (%s / %s %s)%s", e.ID(), e.Name, e.AreaRange, e.CatPrefix, e.CatName, descSuffix(e.Description))
 		}
 	}
 	emitText(out, strings.Join(lines, "\n"), quiet, true)
@@ -907,41 +922,12 @@ func descSuffix(desc string) string {
 	return "  - " + desc
 }
 
-func recordID(rec any) string {
-	switch r := rec.(type) {
-	case taxonomy.AreaRecord:
-		return r.QualifiedRange()
-	case taxonomy.CategoryRecord:
-		return r.QualifiedPrefix()
-	case taxonomy.Entry:
-		return r.QualifiedID()
-	default:
-		return ""
+func countTrue(flags ...bool) int {
+	n := 0
+	for _, b := range flags {
+		if b {
+			n++
+		}
 	}
-}
-
-func recordFields(rec any) (string, string, string) {
-	switch r := rec.(type) {
-	case taxonomy.AreaRecord:
-		return r.QualifiedRange(), r.Name, r.Description
-	case taxonomy.CategoryRecord:
-		return r.QualifiedPrefix(), r.Name, r.Description
-	case taxonomy.Entry:
-		return r.QualifiedID(), r.Name, r.Description
-	default:
-		return "", "", ""
-	}
-}
-
-func recordMap(rec any) map[string]any {
-	switch r := rec.(type) {
-	case taxonomy.AreaRecord:
-		return r.ToMap()
-	case taxonomy.CategoryRecord:
-		return r.ToMap()
-	case taxonomy.Entry:
-		return r.ToMap()
-	default:
-		return nil
-	}
+	return n
 }

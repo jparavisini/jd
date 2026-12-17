@@ -36,7 +36,7 @@ func copyExample(t *testing.T, name, dstDir, dstName string) string {
 
 func strPtr(s string) *string { return &s }
 
-func TestResolveConfigPrecedenceAndFailClosedRoot(t *testing.T) {
+func TestResolveRegistryPrecedenceAndFailClosedRoot(t *testing.T) {
 	t.Setenv("JD_CONFIG", "")
 	t.Setenv("JD_INDEX", "")
 	t.Setenv("JD_ROOT", "")
@@ -52,29 +52,28 @@ func TestResolveConfigPrecedenceAndFailClosedRoot(t *testing.T) {
 		t.Fatal(err)
 	}
 
-	// Upward directory walk finds jd.yaml
-	cfg, err := ResolveConfig(ResolveOptions{CWD: nested})
+	reg, err := ResolveRegistry(ResolveOptions{CWD: nested})
 	if err != nil {
-		t.Fatalf("ResolveConfig upward walk: %v", err)
+		t.Fatalf("ResolveRegistry upward walk: %v", err)
 	}
+	cfg := reg.ActiveConfig()
 	if cfg.Index != idx || cfg.Root != vault || cfg.Separator != " " {
 		t.Fatalf("unexpected upward config: %+v", cfg)
 	}
 
-	// Explicit --root without an index checks only inside that directory
 	emptyRoot := filepath.Join(tmp, "empty_root")
 	if err := os.MkdirAll(emptyRoot, 0o755); err != nil {
 		t.Fatal(err)
 	}
-	cfgEmpty, err := ResolveConfig(ResolveOptions{RootOverride: emptyRoot, CWD: nested})
+	regEmpty, err := ResolveRegistry(ResolveOptions{RootOverride: emptyRoot, CWD: nested})
 	if err != nil {
-		t.Fatalf("ResolveConfig empty root: %v", err)
+		t.Fatalf("ResolveRegistry empty root: %v", err)
 	}
+	cfgEmpty := regEmpty.ActiveConfig()
 	if cfgEmpty.Index != "" || cfgEmpty.Root != emptyRoot {
 		t.Fatalf("expected fail-closed empty index, got %+v", cfgEmpty)
 	}
 
-	// XDG config file overrides upward walk and configures separator
 	xdgCfg := filepath.Join(tmp, "xdg", "jd", "config.yaml")
 	if err := os.MkdirAll(filepath.Dir(xdgCfg), 0o755); err != nil {
 		t.Fatal(err)
@@ -82,10 +81,11 @@ func TestResolveConfigPrecedenceAndFailClosedRoot(t *testing.T) {
 	if err := os.WriteFile(xdgCfg, []byte("root: \""+vault+"\"\nindex: \""+idx+"\"\nseparator: \"_\"\n"), 0o644); err != nil {
 		t.Fatal(err)
 	}
-	cfgXDG, err := ResolveConfig(ResolveOptions{CWD: emptyRoot})
+	regXDG, err := ResolveRegistry(ResolveOptions{CWD: emptyRoot})
 	if err != nil {
-		t.Fatalf("ResolveConfig XDG: %v", err)
+		t.Fatalf("ResolveRegistry XDG: %v", err)
 	}
+	cfgXDG := regXDG.ActiveConfig()
 	if cfgXDG.Index != idx || cfgXDG.Separator != "_" {
 		t.Fatalf("unexpected XDG config: %+v", cfgXDG)
 	}
@@ -131,30 +131,25 @@ func TestAddEditRemovePreserveCommentsAndDryRunIsPure(t *testing.T) {
 		t.Fatal(err)
 	}
 
-	// Dry-run on ID-less category must not mutate YAML or in-memory state
 	preview, err := tax.Add("12", "utility bills", MutateOptions{DryRun: true})
-	if err != nil {
-		t.Fatal(err)
-	}
-	if preview.(Entry).JDID != "12.01" {
-		t.Fatalf("expected 12.01, got %+v", preview)
+	if err != nil || preview.ID() != "12.01" {
+		t.Fatalf("expected dry-run 12.01, got %+v, %v", preview, err)
 	}
 	if _, ok := tax.Get("12.01"); ok {
 		t.Fatal("dry-run mutated in-memory entries")
 	}
 
-	// Real mutations
 	area, err := tax.AddArea("30-39", "archive", MutateOptions{})
-	if err != nil || area.AreaRange != "30-39" {
+	if err != nil || area.ID() != "30-39" {
 		t.Fatalf("AddArea: %+v, %v", area, err)
 	}
-	catAny, err := tax.Add("30-39", "legacy", MutateOptions{ExplicitID: "31"})
-	if err != nil || catAny.(CategoryRecord).CatPrefix != "31" {
-		t.Fatalf("Add category: %+v, %v", catAny, err)
+	catRec, err := tax.Add("30-39", "legacy", MutateOptions{ExplicitID: "31"})
+	if err != nil || catRec.ID() != "31" {
+		t.Fatalf("Add category: %+v, %v", catRec, err)
 	}
-	leafAny, err := tax.Add("12", "utility bills", MutateOptions{})
-	if err != nil || leafAny.(Entry).JDID != "12.01" {
-		t.Fatalf("Add leaf: %+v, %v", leafAny, err)
+	leafRec, err := tax.Add("12", "utility bills", MutateOptions{})
+	if err != nil || leafRec.ID() != "12.01" {
+		t.Fatalf("Add leaf: %+v, %v", leafRec, err)
 	}
 	if _, err := tax.Add("11", "taxes", MutateOptions{ExplicitID: "11.09"}); err != nil {
 		t.Fatal(err)
@@ -166,18 +161,16 @@ func TestAddEditRemovePreserveCommentsAndDryRunIsPure(t *testing.T) {
 		t.Fatal("expected invalid ID slot error")
 	}
 
-	// Edit leaf, category, and area
-	if u, err := tax.Edit("11.09", EditOptions{Name: strPtr("annual taxes")}); err != nil || u.(Entry).Name != "annual taxes" {
+	if u, err := tax.Edit("11.09", EditOptions{Name: strPtr("annual taxes")}); err != nil || u.Title() != "annual taxes" {
 		t.Fatalf("Edit leaf: %+v, %v", u, err)
 	}
-	if u, err := tax.Edit("31", EditOptions{Name: strPtr("old files")}); err != nil || u.(CategoryRecord).Name != "old files" {
+	if u, err := tax.Edit("31", EditOptions{Name: strPtr("old files")}); err != nil || u.Title() != "old files" {
 		t.Fatalf("Edit cat: %+v, %v", u, err)
 	}
-	if u, err := tax.Edit("30-39", EditOptions{Name: strPtr("cold storage")}); err != nil || u.(AreaRecord).Name != "cold storage" {
+	if u, err := tax.Edit("30-39", EditOptions{Name: strPtr("cold storage")}); err != nil || u.Title() != "cold storage" {
 		t.Fatalf("Edit area: %+v, %v", u, err)
 	}
 
-	// Remove non-empty category fails without --force
 	if _, err := tax.Remove("11", RemoveOptions{}); err == nil || !strings.Contains(err.Error(), "--force") {
 		t.Fatalf("expected --force error, got %v", err)
 	}
@@ -186,7 +179,7 @@ func TestAddEditRemovePreserveCommentsAndDryRunIsPure(t *testing.T) {
 		t.Fatal(err)
 	}
 	if e12, ok := tax.Get("12"); !ok || !e12.IsCategoryOnly {
-		t.Fatalf("expected 12 to return to category-only after removing 12.01")
+		t.Fatal("expected 12 to return to category-only after removing 12.01")
 	}
 	if _, err := tax.Remove("30-39", RemoveOptions{Force: true}); err != nil {
 		t.Fatal(err)
@@ -195,7 +188,6 @@ func TestAddEditRemovePreserveCommentsAndDryRunIsPure(t *testing.T) {
 		t.Fatal("expected 30-39 to be removed")
 	}
 
-	// Comments survive edits; .bak is written only with Backup: true
 	saved, err := os.ReadFile(idx)
 	if err != nil {
 		t.Fatal(err)
@@ -254,7 +246,6 @@ func TestDescriptionsSearchRankingAndRendering(t *testing.T) {
 		t.Fatal(err)
 	}
 
-	// Rendering whole & scoped
 	indented, err := tax.RenderIndented("")
 	if err != nil {
 		t.Fatal(err)
@@ -272,7 +263,6 @@ func TestDescriptionsSearchRankingAndRendering(t *testing.T) {
 		t.Fatalf("unexpected scoped markdown:\n%s", mdScoped)
 	}
 
-	// Description search, partial multi-word query, and typo tolerance
 	for q, wantID := range map[string]string{
 		"1099-INT":                 "11.02",
 		"bank checking statements": "11.01",
@@ -284,7 +274,6 @@ func TestDescriptionsSearchRankingAndRendering(t *testing.T) {
 		}
 	}
 
-	// Category description inserted right after name (before ids)
 	if _, err := tax.Edit("11", EditOptions{Description: strPtr("checking, savings, wire transfers")}); err != nil {
 		t.Fatal(err)
 	}
@@ -293,7 +282,6 @@ func TestDescriptionsSearchRankingAndRendering(t *testing.T) {
 		t.Fatalf("description not inserted after name:\n%s", string(saved))
 	}
 
-	// Whole-word/plural match in description beats word-prefix/mid-word substrings
 	if _, err := tax.Add("20-29", "career", MutateOptions{}); err != nil {
 		t.Fatal(err)
 	}
@@ -308,7 +296,6 @@ func TestDescriptionsSearchRankingAndRendering(t *testing.T) {
 		t.Fatalf("Search(car) top = %+v, %v; want automotive", carHits, err)
 	}
 
-	// Entry description outranks parent category description
 	if _, err := tax.Edit("11.02", EditOptions{Description: strPtr("wire transfers, international routing")}); err != nil {
 		t.Fatal(err)
 	}
@@ -317,7 +304,6 @@ func TestDescriptionsSearchRankingAndRendering(t *testing.T) {
 		t.Fatalf("Search(wire) top = %+v, %v; want 11.02", wireHits, err)
 	}
 
-	// Clear description collapses ID mapping back to plain scalar
 	if _, err := tax.Edit("11.01", EditOptions{Description: strPtr("direct deposit")}); err != nil {
 		t.Fatal(err)
 	}

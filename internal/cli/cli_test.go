@@ -87,13 +87,7 @@ func TestUnixPipesAddToPathAndLsToPathNull(t *testing.T) {
 	if code != 0 || errOut != "" {
 		t.Fatalf("path --missing -0 failed: %d, %q", code, errOut)
 	}
-	var paths []string
 	for _, p := range strings.Split(missingOut, "\x00") {
-		if p != "" {
-			paths = append(paths, p)
-		}
-	}
-	for _, p := range paths {
 		if p == resolved {
 			t.Fatalf("existing dir %q appeared in --missing", resolved)
 		}
@@ -117,11 +111,10 @@ func TestStdinIndexFilterAndMarkdownRender(t *testing.T) {
 	}
 }
 
-func TestErrorsToStderrEvenWithJSONAndExitCodes(t *testing.T) {
+func TestErrorsToStderrExitCodesAndCommandFlagValidation(t *testing.T) {
 	tmp := t.TempDir()
 	idx := copyExample(t, "index.yaml", tmp, "index.yaml")
 
-	// Runtime error (exit 1) with --json keeps stdout empty
 	code, out, errOut := runCLI([]string{"path", "99.99", "--json", "--index", idx}, "")
 	if code != 1 || out != "" {
 		t.Fatalf("expected exit 1 + empty stdout, got %d, %q, %q", code, out, errOut)
@@ -131,14 +124,21 @@ func TestErrorsToStderrEvenWithJSONAndExitCodes(t *testing.T) {
 		t.Fatalf("unexpected JSON stderr: %q", errOut)
 	}
 
-	// Usage errors (exit 2)
-	code, out, errOut = runCLI([]string{"ls", "--areas", "--categories", "--index", idx}, "")
-	if code != 2 || out != "" || !strings.Contains(errOut, "cannot be used together") {
-		t.Fatalf("expected exit 2 for conflicting flags, got %d, %q, %q", code, out, errOut)
+	usageCases := []struct {
+		argv []string
+		want string
+	}{
+		{[]string{"ls", "--areas", "--categories", "--index", idx}, "cannot be used together"},
+		{[]string{"ls", "--json", "--plain", "--index", idx}, "--json and --plain"},
+		{[]string{"search", "tax", "--force", "--index", idx}, "Unknown flag '--force' for command 'search'"},
+		{[]string{"next", "11", "--backup", "--index", idx}, "Unknown flag '--backup' for command 'next'"},
+		{[]string{"add", "11", "   ", "--index", idx}, "empty"},
 	}
-	code, out, errOut = runCLI([]string{"add", "11", "   ", "--index", idx}, "")
-	if code != 2 || out != "" || !strings.Contains(errOut, "empty") {
-		t.Fatalf("expected exit 2 for empty name, got %d, %q, %q", code, out, errOut)
+	for _, tc := range usageCases {
+		code, out, errOut = runCLI(tc.argv, "")
+		if code != 2 || out != "" || !strings.Contains(errOut, tc.want) {
+			t.Fatalf("argv=%v got (%d, %q, %q); want exit 2 containing %q", tc.argv, code, out, errOut, tc.want)
+		}
 	}
 }
 
@@ -163,7 +163,6 @@ func TestQuietDoubleDashAndJSONCRUD(t *testing.T) {
 		t.Fatalf("unexpected add JSON: %s", out)
 	}
 
-	// Full CRUD cycle on area + description edit
 	code, out, _ = runCLI([]string{"add", "--area", "30-39", "archive", "--desc", "cold records", "--json", "--index", idx}, "")
 	if code != 0 || !strings.Contains(out, `"area": "30-39"`) {
 		t.Fatalf("add area failed: %d, %s", code, out)
@@ -201,19 +200,16 @@ func TestMultiSystemPipelinesAndRouting(t *testing.T) {
 		t.Fatal(err)
 	}
 
-	// ls --systems
 	code, out, errOut := runCLI([]string{"ls", "--systems", "--json", "--config", cfg}, "")
 	if code != 0 || errOut != "" || !strings.Contains(out, `"system": "H01"`) || !strings.Contains(out, `"system": "W01"`) {
 		t.Fatalf("ls --systems failed: %d, %s, %s", code, out, errOut)
 	}
 
-	// Cross-system search --all
 	code, out, errOut = runCLI([]string{"search", "tax", "--all", "--plain", "--config", cfg}, "")
 	if code != 0 || errOut != "" || !strings.Contains(out, "W01.91.10\t2025 corporate taxes") {
 		t.Fatalf("search --all failed: %d, %q, %q", code, out, errOut)
 	}
 
-	// ls --all | path --missing -0 resolves paths across BOTH roots with per-system separators
 	code, lsAll, _ := runCLI([]string{"ls", "--all", "--plain", "--config", cfg}, "")
 	if code != 0 || !strings.Contains(lsAll, "H01.11.01\tchecking") || !strings.Contains(lsAll, "W01.11.01\tacme corp") {
 		t.Fatalf("ls --all failed: %d, %q", code, lsAll)
@@ -227,7 +223,6 @@ func TestMultiSystemPipelinesAndRouting(t *testing.T) {
 		t.Fatalf("missing paths did not span both systems: %q", missing)
 	}
 
-	// Prefix-routed add -> pipe into path
 	code, addedID, errOut := runCLI([]string{"add", "W01.11", "initech", "--desc", "discovery audit", "--plain", "--config", cfg}, "")
 	if code != 0 || errOut != "" || strings.TrimSpace(addedID) != "W01.11.03" {
 		t.Fatalf("add W01.11 failed: %d, %q, %q", code, addedID, errOut)
@@ -237,7 +232,6 @@ func TestMultiSystemPipelinesAndRouting(t *testing.T) {
 		t.Fatalf("path for new W01 ID failed: %d, %q, %q", code, newPath, errOut)
 	}
 
-	// Prefixed leaf folder on disk is matched by path
 	prefixedDir := filepath.Join(workRoot, "10-19_clients", "11_active", "W01.11.01_acme_corp")
 	if err := os.MkdirAll(prefixedDir, 0o755); err != nil {
 		t.Fatal(err)
@@ -247,19 +241,16 @@ func TestMultiSystemPipelinesAndRouting(t *testing.T) {
 		t.Fatalf("prefixed leaf path failed: %d, %s", code, out)
 	}
 
-	// System root path
 	code, out, _ = runCLI([]string{"path", "W01", "--plain", "--config", cfg}, "")
 	if code != 0 || strings.TrimSpace(out) != workRoot {
 		t.Fatalf("path W01 = %q; want %q", out, workRoot)
 	}
 
-	// Render markdown across all systems
 	code, mdAll, _ := runCLI([]string{"ls", "--all", "--format", "markdown", "--config", cfg}, "")
 	if code != 0 || !strings.Contains(mdAll, "# H01.10-19 finance") || !strings.Contains(mdAll, "- W01.11.03 initech: discovery audit") {
 		t.Fatalf("ls --all markdown failed:\n%s", mdAll)
 	}
 
-	// Conflicting --all flags exit 2
 	code, out, _ = runCLI([]string{"search", "tax", "--all", "--system", "W01", "--config", cfg}, "")
 	if code != 2 || out != "" {
 		t.Fatalf("expected exit 2 for --all + --system, got %d", code)

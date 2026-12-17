@@ -91,7 +91,6 @@ func TestAgentSkillMatchesSpecAndCLISkillFlag(t *testing.T) {
 		t.Fatal("SKILL.md body cannot be empty")
 	}
 
-	// Verify jd --skill prints exact bundled SKILL.md to stdout
 	code, out, errOut := runCLI([]string{"--skill"}, "")
 	if code != 0 || errOut != "" || out != text {
 		t.Fatalf("jd --skill mismatch: code=%d err=%q", code, errOut)
