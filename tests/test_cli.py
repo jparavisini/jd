@@ -9,7 +9,7 @@ from pathlib import Path
 import pytest
 
 from jd_cli.cli import build_parser, main
-from tests.test_taxonomy import SAMPLE_YAML, write_sample_index
+from tests.test_taxonomy import EXAMPLE_INDEX, write_sample_index
 
 
 def _run_cli(argv: list[str], capsys, monkeypatch: pytest.MonkeyPatch | None = None, stdin: str | None = None):
@@ -68,7 +68,10 @@ def test_unix_pipes_add_to_path_and_ls_to_path_null(tmp_path: Path, capsys, monk
 
 def test_stdin_index_filter_and_markdown_render(tmp_path: Path, capsys, monkeypatch: pytest.MonkeyPatch) -> None:
     code, out, err = _run_cli(
-        ["--index", "-", "ls", "10-19", "--format", "markdown"], capsys, monkeypatch, stdin=SAMPLE_YAML
+        ["--index", "-", "ls", "10-19", "--format", "markdown"],
+        capsys,
+        monkeypatch,
+        stdin=EXAMPLE_INDEX.read_text(encoding="utf-8"),
     )
     assert code == 0 and err == ""
     assert "# 10-19 finance" in out

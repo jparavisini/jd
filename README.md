@@ -80,6 +80,8 @@ jd rm 11.05
 
 ## Taxonomy YAML Format
 
+See [examples/index.yaml](examples/index.yaml) (try `jd --index examples/index.yaml ls`):
+
 ```yaml
 areas:
   "10-19":

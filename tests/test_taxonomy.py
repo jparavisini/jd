@@ -2,40 +2,20 @@
 
 from __future__ import annotations
 
+import shutil
 from pathlib import Path
 
 import pytest
 
 from jd_cli.taxonomy import JDError, JDTaxonomy, JDUsageError, resolve_config
 
-SAMPLE_YAML = """\
-# Top-level comment that must survive edits
-areas:
-  "10-19":
-    name: finance
-    categories:
-      11:
-        name: banking
-        ids:
-          1: checking
-          2: savings
-      12:
-        name: receipts
-        # Category-only comment
-  "20-29":
-    name: projects
-    categories:
-      21.web:
-        name: website
-        ids:
-          "01": design
-"""
+EXAMPLE_INDEX = Path(__file__).resolve().parent.parent / "examples/index.yaml"
 
 
-def write_sample_index(tmp_path: Path, filename: str = "jd.yaml") -> Path:
+def write_sample_index(tmp_path: Path, filename: str = "index.yaml") -> Path:
     idx = tmp_path / filename
     idx.parent.mkdir(parents=True, exist_ok=True)
-    idx.write_text(SAMPLE_YAML, encoding="utf-8")
+    shutil.copyfile(EXAMPLE_INDEX, idx)
     return idx
 
 
@@ -130,8 +110,8 @@ def test_add_rename_remove_preserve_comments_and_dry_run_is_pure(tmp_path: Path)
 
     # Comments survive edits; .bak is written only with backup=True
     saved = idx.read_text(encoding="utf-8")
-    assert "# Top-level comment that must survive edits" in saved
-    assert "# Category-only comment" in saved
+    assert "# Example Johnny.Decimal taxonomy" in saved
+    assert "# Category without leaf IDs" in saved
     assert not idx.with_suffix(".yaml.bak").exists()
 
 
@@ -151,7 +131,7 @@ def test_resolve_path_handles_space_underscore_dash_and_separator(tmp_path: Path
 
 
 def test_render_indented_and_markdown_whole_and_scoped(tmp_path: Path) -> None:
-    tax = JDTaxonomy.loads(SAMPLE_YAML, root=tmp_path)
+    tax = JDTaxonomy.loads(EXAMPLE_INDEX.read_text(encoding="utf-8"), root=tmp_path)
     indented = tax.render_indented()
     assert "10-19 finance\n  11 banking\n    11.01 checking\n" in indented
     md_scoped = tax.render_markdown("10-19")
