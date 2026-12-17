@@ -1,3 +1,3 @@
-"""Authoritative CLI for YAML-backed Johnny.Decimal taxonomies."""
+"""Unix CLI for Johnny.Decimal systems."""
 
 __version__ = "0.1.0"

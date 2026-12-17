@@ -88,8 +88,7 @@ def resolve_config(
 ) -> JDConfig:
     """Resolve ``(index, root, separator)`` from flags, env, XDG config, or upward walk.
 
-    Never falls back to any hardcoded personal directory. When ``root`` is set
-    explicitly without ``index``, only looks inside that root.
+    When ``root`` is set without ``index``, checks only inside that root.
     """
     explicit_cfg = config_path or (Path(os.environ["JD_CONFIG"]) if os.environ.get("JD_CONFIG") else None)
     cfg_file = (explicit_cfg or _xdg_config_path()).expanduser()

@@ -41,7 +41,7 @@ index: ~/documents/jd.yaml
 separator: " "   # " " (default), "_", or "-"
 ```
 
-When `root` is set without `index`, `jd` only checks inside `root` and never falls back elsewhere.
+When `root` is set without `index`, `jd` checks only inside `root`.
 
 ## Usage & Pipelines
 

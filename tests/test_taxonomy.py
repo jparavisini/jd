@@ -57,7 +57,7 @@ def test_resolve_config_precedence_and_fail_closed_root(tmp_path: Path, monkeypa
     assert cfg.root == vault.resolve()
     assert cfg.separator == " "
 
-    # Explicit --root without an index inside it MUST NOT fall back elsewhere
+    # Explicit --root checks only inside that directory
     empty_root = tmp_path / "empty_root"
     empty_root.mkdir()
     cfg_empty = resolve_config(root_override=empty_root, cwd=nested)
@@ -128,7 +128,7 @@ def test_add_rename_remove_preserve_comments_and_dry_run_is_pure(tmp_path: Path)
     tax.remove("30-39", force=True)
     assert tax.get_area("30-39") is None
 
-    # Comments survived, and no .bak litter created unless requested
+    # Comments survive edits; .bak is written only with backup=True
     saved = idx.read_text(encoding="utf-8")
     assert "# Top-level comment that must survive edits" in saved
     assert "# Category-only comment" in saved
