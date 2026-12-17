@@ -5,7 +5,10 @@ from __future__ import annotations
 import re
 from pathlib import Path
 
+import pytest
 from ruamel.yaml import YAML
+
+from jd_cli.cli import main
 
 SKILL_DIR = Path(__file__).resolve().parent.parent / "skills/johnny-decimal"
 ALLOWED_FIELDS = {"name", "description", "license", "compatibility", "metadata", "allowed-tools"}
@@ -44,3 +47,12 @@ def test_agent_skill_matches_spec() -> None:
         assert isinstance(fm["allowed-tools"], str)
 
     assert body.strip(), "SKILL.md body cannot be empty"
+
+
+def test_cli_skill_flag_prints_bundled_skill(capsys) -> None:
+    with pytest.raises(SystemExit) as exc:
+        main(["--skill"])
+    assert exc.value.code == 0
+    captured = capsys.readouterr()
+    assert captured.err == ""
+    assert captured.out == (SKILL_DIR / "SKILL.md").read_text(encoding="utf-8")

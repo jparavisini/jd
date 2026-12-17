@@ -5,6 +5,7 @@ from __future__ import annotations
 import argparse
 import json
 import sys
+from importlib import resources
 from pathlib import Path
 from typing import Any
 
@@ -92,6 +93,41 @@ def _read_path_targets(targets: list[str], *, index_from_stdin: bool) -> tuple[l
     return collected, True
 
 
+def _read_bundled_skill() -> str:
+    pkg_skill = resources.files("jd_cli").joinpath("SKILL.md")
+    if pkg_skill.is_file():
+        return pkg_skill.read_text(encoding="utf-8")
+    repo_skill = Path(__file__).resolve().parents[2] / "skills/johnny-decimal/SKILL.md"
+    if repo_skill.is_file():
+        return repo_skill.read_text(encoding="utf-8")
+    raise JDError("Bundled SKILL.md not found")
+
+
+class _PrintSkillAction(argparse.Action):
+    def __init__(
+        self,
+        option_strings: list[str],
+        dest: str = argparse.SUPPRESS,
+        default: str = argparse.SUPPRESS,
+        help: str | None = None,
+    ) -> None:
+        super().__init__(option_strings=option_strings, dest=dest, default=default, nargs=0, help=help)
+
+    def __call__(
+        self,
+        parser: argparse.ArgumentParser,
+        namespace: argparse.Namespace,
+        values: Any,
+        option_string: str | None = None,
+    ) -> None:
+        try:
+            sys.stdout.write(_read_bundled_skill())
+        except JDError as exc:
+            print(f"jd: {exc}", file=sys.stderr)
+            parser.exit(1)
+        parser.exit(0)
+
+
 def build_parser() -> argparse.ArgumentParser:
     common = argparse.ArgumentParser(add_help=False)
     common.add_argument("--config", type=Path, default=argparse.SUPPRESS, help="Config YAML path")
@@ -108,6 +144,7 @@ def build_parser() -> argparse.ArgumentParser:
         parents=[common],
         description="A versatile Unix CLI for Johnny.Decimal systems.",
     )
+    parser.add_argument("--skill", action=_PrintSkillAction, help="Print bundled Agent Skill (SKILL.md) to stdout")
     parser.add_argument("--version", action="version", version=f"%(prog)s {__version__}")
 
     sub = parser.add_subparsers(dest="command", required=True)

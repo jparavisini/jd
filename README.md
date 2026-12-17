@@ -23,6 +23,8 @@ uv tool install -e /path/to/jd
 
 # optional Agent Skill:
 npx skills add jparavisini/jd -g
+# or print the bundled SKILL.md directly:
+jd --skill
 ```
 
 ## Configuration
