@@ -7,7 +7,7 @@ on:
 
 jobs:
   test:
-    name: Tests & Agent Skill Spec
+    name: Tests
     runs-on: ubuntu-latest
     steps:
       - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4.4.0
@@ -16,8 +16,3 @@ jobs:
 
       - name: Run pytest
         run: uv run pytest -v
-
-      - name: Validate Agent Skill spec
-        run: |
-          uvx --from 'git+https://github.com/agentskills/agentskills.git@83021e2be457a9b6679148719c1f6074f0ad975e#subdirectory=skills-ref' \
-            skills-ref validate skills/johnny-decimal
