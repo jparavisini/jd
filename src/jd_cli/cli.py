@@ -142,13 +142,15 @@ def build_parser() -> argparse.ArgumentParser:
     p_add.add_argument("parent", type=str, help="Parent area/category, or new area range with --area")
     p_add.add_argument("name", type=str, help="Descriptive name")
     p_add.add_argument("--id", dest="explicit_id", default=None, help="Explicit slot (e.g. 11.05, 05, or 15)")
+    p_add.add_argument("--desc", "--description", dest="description", default=None, help="Optional description/keywords")
     p_add.add_argument("--area", action="store_true", help="Create a new top-level area (NN-NN)")
     p_add.add_argument("--dry-run", action="store_true", help="Preview without writing")
     p_add.add_argument("--backup", action="store_true", help="Write a .bak copy before saving")
 
-    p_ren = sub.add_parser("rename", parents=[common], help="Rename an area, category, or ID")
+    p_ren = sub.add_parser("rename", parents=[common], help="Rename or update description of an area, category, or ID")
     p_ren.add_argument("target", type=str, help="Area, category, or ID")
-    p_ren.add_argument("new_name", type=str, help="New descriptive name")
+    p_ren.add_argument("new_name", nargs="?", default=None, help="New descriptive name (optional when --desc is set)")
+    p_ren.add_argument("--desc", "--description", dest="description", default=None, help="Set or clear (\"\") description")
     p_ren.add_argument("--dry-run", action="store_true", help="Preview without writing")
     p_ren.add_argument("--backup", action="store_true", help="Write a .bak copy before saving")
 
@@ -187,7 +189,12 @@ def _cmd_ls(args: argparse.Namespace, tax: JDTaxonomy, *, mode: str, quiet: bool
             items = tax.areas()
         if fmt == "json":
             return _emit_json({"areas": [a.to_dict() for a in items]}, quiet=quiet)
-        lines = [f"{a.area_range}\t{a.name}" if fmt == "tsv" else f"{a.area_range}  {a.name}" for a in items]
+        lines = [
+            f"{a.area_range}\t{a.name}\t{a.description}"
+            if fmt == "tsv"
+            else f"{a.area_range}  {a.name}{f'  - {a.description}' if a.description else ''}"
+            for a in items
+        ]
         return _emit_text("\n".join(lines), quiet=quiet)
 
     if args.categories:
@@ -195,10 +202,14 @@ def _cmd_ls(args: argparse.Namespace, tax: JDTaxonomy, *, mode: str, quiet: bool
         if fmt == "json":
             return _emit_json({"categories": [c.to_dict() for c in cats]}, quiet=quiet)
         if fmt == "tsv":
-            lines = [f"{c.cat_prefix}\t{c.name}\t{c.area_range}\t{str(c.has_ids).lower()}" for c in cats]
+            lines = [
+                f"{c.cat_prefix}\t{c.name}\t{c.area_range}\t{str(c.has_ids).lower()}\t{c.description}"
+                for c in cats
+            ]
         else:
             lines = [
-                f"{c.cat_prefix:<8} {c.name}{'' if c.has_ids else ' (category-only)'}  [{c.area_range} {c.area_name}]"
+                f"{c.cat_prefix:<8} {c.name}{'' if c.has_ids else ' (category-only)'}"
+                f"  [{c.area_range} {c.area_name}]{f'  - {c.description}' if c.description else ''}"
                 for c in cats
             ]
         return _emit_text("\n".join(lines), quiet=quiet)
@@ -207,9 +218,13 @@ def _cmd_ls(args: argparse.Namespace, tax: JDTaxonomy, *, mode: str, quiet: bool
     if fmt == "json":
         return _emit_json({"entries": [e.to_dict() for e in entries]}, quiet=quiet)
     if fmt == "tsv":
-        lines = [f"{e.jd_id}\t{e.name}\t{e.cat_prefix}\t{e.area_range}" for e in entries]
+        lines = [f"{e.jd_id}\t{e.name}\t{e.cat_prefix}\t{e.area_range}\t{e.description}" for e in entries]
     else:
-        lines = [f"{e.jd_id:<8} {e.name}  ({e.area_range} / {e.cat_prefix} {e.cat_name})" for e in entries]
+        lines = [
+            f"{e.jd_id:<8} {e.name}  ({e.area_range} / {e.cat_prefix} {e.cat_name})"
+            f"{f'  - {e.description}' if e.description else ''}"
+            for e in entries
+        ]
     return _emit_text("\n".join(lines), quiet=quiet)
 
 
@@ -218,9 +233,13 @@ def _cmd_search(args: argparse.Namespace, tax: JDTaxonomy, *, mode: str, quiet: 
     if mode == "json":
         return _emit_json({"query": args.query, "entries": [e.to_dict() for e in matches]}, quiet=quiet)
     if mode == "plain":
-        lines = [f"{e.jd_id}\t{e.name}\t{e.cat_prefix}\t{e.area_range}" for e in matches]
+        lines = [f"{e.jd_id}\t{e.name}\t{e.cat_prefix}\t{e.area_range}\t{e.description}" for e in matches]
     else:
-        lines = [f"{e.jd_id:<8} {e.name}  ({e.area_range} / {e.cat_prefix} {e.cat_name})" for e in matches]
+        lines = [
+            f"{e.jd_id:<8} {e.name}  ({e.area_range} / {e.cat_prefix} {e.cat_name})"
+            f"{f'  - {e.description}' if e.description else ''}"
+            for e in matches
+        ]
     return _emit_text("\n".join(lines), quiet=quiet)
 
 
@@ -268,13 +287,14 @@ def _cmd_add(args: argparse.Namespace, tax: JDTaxonomy, *, mode: str, quiet: boo
         if args.explicit_id is not None:
             raise JDUsageError("--id cannot be used with --area")
         created: AreaRecord | CategoryRecord | JDEntry = tax.add_area(
-            args.parent, args.name, dry_run=args.dry_run, backup=args.backup
+            args.parent, args.name, description=args.description, dry_run=args.dry_run, backup=args.backup
         )
     else:
         created = tax.add(
             args.parent,
             args.name,
             explicit_id=args.explicit_id,
+            description=args.description,
             dry_run=args.dry_run,
             backup=args.backup,
         )
@@ -284,13 +304,20 @@ def _cmd_add(args: argparse.Namespace, tax: JDTaxonomy, *, mode: str, quiet: boo
 
 
 def _cmd_rename(args: argparse.Namespace, tax: JDTaxonomy, *, mode: str, quiet: bool) -> int:
-    updated = tax.rename(args.target, args.new_name, dry_run=args.dry_run, backup=args.backup)
+    updated = tax.rename(
+        args.target,
+        args.new_name,
+        description=args.description,
+        dry_run=args.dry_run,
+        backup=args.backup,
+    )
     if mode == "json":
         return _emit_json({"renamed": updated.to_dict(), "dry_run": args.dry_run}, quiet=quiet)
     rec_id = _record_id(updated)
     if mode == "plain":
-        return _emit_text(f"{rec_id}\t{updated.name}", quiet=quiet)
-    return _emit_text(f"{rec_id}  {updated.name}", quiet=quiet)
+        return _emit_text(f"{rec_id}\t{updated.name}\t{updated.description}", quiet=quiet)
+    desc_suffix = f"  - {updated.description}" if updated.description else ""
+    return _emit_text(f"{rec_id}  {updated.name}{desc_suffix}", quiet=quiet)
 
 
 def _cmd_rm(args: argparse.Namespace, tax: JDTaxonomy, *, mode: str, quiet: bool) -> int:

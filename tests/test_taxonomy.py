@@ -133,8 +133,36 @@ def test_resolve_path_handles_space_underscore_dash_and_separator(tmp_path: Path
 def test_render_indented_and_markdown_whole_and_scoped(tmp_path: Path) -> None:
     tax = JDTaxonomy.loads(EXAMPLE_INDEX.read_text(encoding="utf-8"), root=tmp_path)
     indented = tax.render_indented()
-    assert "10-19 finance\n  11 banking\n    11.01 checking\n" in indented
+    assert "10-19 finance - personal money, accounts, and tax filings\n  11 banking\n    11.01 checking\n" in indented
+    assert "    11.02 savings - high-yield savings, CDs, APY, 1099-INT\n" in indented
     md_scoped = tax.render_markdown("10-19")
     assert "# 10-19 finance" in md_scoped
+    assert "personal money, accounts, and tax filings" in md_scoped
+    assert "- 11.02 savings: high-yield savings, CDs, APY, 1099-INT" in md_scoped
     assert "- 12 receipts" in md_scoped
     assert "20-29" not in md_scoped
+
+
+def test_descriptions_roundtrip_and_search_ranking_partial_and_typos(tmp_path: Path) -> None:
+    idx = write_sample_index(tmp_path)
+    tax = JDTaxonomy.load(idx, root=tmp_path)
+
+    # Search hits description keywords, partial multi-word queries, and typos
+    assert tax.search("1099-INT")[0].jd_id == "11.02"
+    assert tax.search("bank checking statements")[0].jd_id == "11.01"
+    assert tax.search("savigns")[0].jd_id == "11.02"
+
+    # Add with description creates mapping; without description stays scalar
+    created = tax.add("11", "investments", description="brokerage, index funds, ETFs")
+    assert created.description == "brokerage, index funds, ETFs"
+    assert tax.search("etfs")[0].jd_id == created.jd_id
+
+    # Update description without renaming, then clear description back to scalar
+    updated = tax.rename("11.01", description="direct deposit, monthly statements")
+    assert updated.name == "checking"
+    assert updated.description == "direct deposit, monthly statements"
+    assert tax.search("direct deposit")[0].jd_id == "11.01"
+
+    cleared = tax.rename("11.01", description="")
+    assert cleared.description == ""
+    assert "1: checking\n" in idx.read_text(encoding="utf-8")

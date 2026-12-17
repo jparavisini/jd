@@ -10,6 +10,7 @@ import os
 import re
 import shutil
 from dataclasses import dataclass
+from difflib import SequenceMatcher
 from pathlib import Path
 from typing import Any
 
@@ -168,9 +169,10 @@ def _format_dir_name(prefix: str, name: str, separator: str) -> str:
 class AreaRecord:
     area_range: str
     name: str
+    description: str = ""
 
     def to_dict(self) -> dict[str, Any]:
-        return {"area": self.area_range, "name": self.name}
+        return {"area": self.area_range, "name": self.name, "description": self.description}
 
 
 @dataclass(frozen=True)
@@ -182,11 +184,14 @@ class CategoryRecord:
     cat_prefix: str
     name: str
     has_ids: bool
+    description: str = ""
+    area_description: str = ""
 
     def to_dict(self) -> dict[str, Any]:
         return {
             "category": self.cat_prefix,
             "name": self.name,
+            "description": self.description,
             "area": self.area_range,
             "area_name": self.area_name,
             "has_ids": self.has_ids,
@@ -205,6 +210,9 @@ class JDEntry:
     area_range: str
     area_name: str
     is_category_only: bool = False
+    description: str = ""
+    cat_description: str = ""
+    area_description: str = ""
 
     @property
     def label(self) -> str:
@@ -214,12 +222,25 @@ class JDEntry:
         return {
             "id": self.jd_id,
             "name": self.name,
+            "description": self.description,
             "category": self.cat_prefix,
             "category_name": self.cat_name,
             "area": self.area_range,
             "area_name": self.area_name,
             "category_only": self.is_category_only,
         }
+
+
+def _parse_id_value(jd_id: str, value: Any) -> tuple[str, str]:
+    """Parse an ID entry stored either as ``'name'`` or ``{'name': ..., 'description': ...}``."""
+    if isinstance(value, dict):
+        if "name" not in value or not str(value["name"]).strip():
+            raise JDError(f"Malformed ID '{jd_id}': mapping must include a non-empty 'name'")
+        desc = str(value.get("description") or "").strip()
+        return str(value["name"]).strip(), desc
+    if value is None or not str(value).strip():
+        raise JDError(f"Malformed ID '{jd_id}': name cannot be empty")
+    return str(value).strip(), ""
 
 
 def _new_yaml_rt() -> YAML:
@@ -287,13 +308,15 @@ class JDTaxonomy:
                 raise JDError(f"Malformed area '{area_range}': missing 'name'")
             area_range_s = str(area_range)
             area_name = str(area["name"])
-            self._areas[area_range_s] = AreaRecord(area_range=area_range_s, name=area_name)
+            area_desc = str(area.get("description") or "").strip()
+            self._areas[area_range_s] = AreaRecord(area_range=area_range_s, name=area_name, description=area_desc)
 
             for cat_key, cat in (area.get("categories") or {}).items():
                 if not isinstance(cat, dict) or "name" not in cat:
                     raise JDError(f"Malformed category '{cat_key}' in area '{area_range_s}': missing 'name'")
                 cat_num, cat_prefix = _normalize_cat_key(cat_key)
                 cat_name = str(cat["name"])
+                cat_desc = str(cat.get("description") or "").strip()
                 ids_map = cat.get("ids") or {}
                 has_ids = bool(ids_map)
                 self._categories[cat_prefix] = CategoryRecord(
@@ -304,19 +327,25 @@ class JDTaxonomy:
                     cat_prefix=cat_prefix,
                     name=cat_name,
                     has_ids=has_ids,
+                    description=cat_desc,
+                    area_description=area_desc,
                 )
                 if has_ids:
-                    for id_key, id_name in ids_map.items():
+                    for id_key, id_val in ids_map.items():
                         jd_id = f"{cat_prefix}.{str(id_key).zfill(2)}"
+                        id_name, id_desc = _parse_id_value(jd_id, id_val)
                         self._entries[jd_id] = JDEntry(
                             jd_id=jd_id,
-                            name=str(id_name),
+                            name=id_name,
                             cat_num=cat_num,
                             cat_prefix=cat_prefix,
                             cat_name=cat_name,
                             area_range=area_range_s,
                             area_name=area_name,
                             is_category_only=False,
+                            description=id_desc,
+                            cat_description=cat_desc,
+                            area_description=area_desc,
                         )
                 else:
                     self._entries[cat_prefix] = JDEntry(
@@ -328,6 +357,9 @@ class JDTaxonomy:
                         area_range=area_range_s,
                         area_name=area_name,
                         is_category_only=True,
+                        description=cat_desc,
+                        cat_description=cat_desc,
+                        area_description=area_desc,
                     )
 
     # --- Queries ---
@@ -388,25 +420,63 @@ class JDTaxonomy:
         for entry in self._entries.values():
             id_low = entry.jd_id.lower()
             name_low = entry.name.lower()
-            cat_low = entry.cat_name.lower()
-            area_low = entry.area_name.lower()
-            combined = f"{id_low} {name_low} {cat_low} {area_low}"
+            desc_low = entry.description.lower()
+            cat_low = f"{entry.cat_name} {entry.cat_description}".lower().strip()
+            area_low = f"{entry.area_name} {entry.area_description}".lower().strip()
+            combined = f"{id_low} {name_low} {cat_low} {desc_low} {area_low}"
+            fuzzy_words = [w for w in re.split(r"[^a-z0-9]+", f"{name_low} {cat_low} {desc_low}") if len(w) >= 3]
 
             score = 0
             if q == id_low:
-                score += 100
+                score += 120
             elif id_low.startswith(q):
-                score += 80
-            if q == name_low:
                 score += 90
+            if q == name_low:
+                score += 100
             elif q in name_low:
-                score += 55
+                score += 60
             if q in cat_low:
+                score += 40
+            if desc_low and q in desc_low:
                 score += 35
             if q in area_low:
                 score += 15
-            if tokens and all(t in combined for t in tokens):
-                score += 25 + sum(10 for t in tokens if re.search(r"\b" + re.escape(t) + r"\b", combined))
+
+            matched_tokens = 0
+            for t in tokens:
+                word_re = r"\b" + re.escape(t) + r"\b"
+                t_score = 0
+                if t == id_low or id_low.startswith(t):
+                    t_score = max(t_score, 25)
+                if re.search(word_re, name_low):
+                    t_score = max(t_score, 30)
+                elif t in name_low:
+                    t_score = max(t_score, 18)
+                if re.search(word_re, cat_low):
+                    t_score = max(t_score, 20)
+                elif t in cat_low:
+                    t_score = max(t_score, 12)
+                if desc_low:
+                    if re.search(word_re, desc_low):
+                        t_score = max(t_score, 18)
+                    elif t in desc_low:
+                        t_score = max(t_score, 10)
+                if re.search(word_re, area_low):
+                    t_score = max(t_score, 8)
+                elif t in area_low:
+                    t_score = max(t_score, 4)
+
+                if t_score > 0:
+                    score += t_score
+                    matched_tokens += 1
+                elif len(t) >= 4 and fuzzy_words:
+                    best = max(SequenceMatcher(None, t, w).ratio() for w in fuzzy_words)
+                    if best >= 0.78:
+                        score += 12
+                        matched_tokens += 1
+
+            if len(tokens) > 1 and matched_tokens == len(tokens):
+                score += 30
 
             if score > 0:
                 scored.append((score, entry.jd_id, entry))
@@ -492,6 +562,7 @@ class JDTaxonomy:
         area_range: str,
         name: str,
         *,
+        description: str | None = None,
         dry_run: bool = False,
         backup: bool = False,
     ) -> AreaRecord:
@@ -504,19 +575,22 @@ class JDTaxonomy:
             raise JDUsageError("Area name cannot be empty")
         if raw_range in self._areas:
             raise JDError(f"Area '{raw_range}' already exists")
+        clean_desc = (description or "").strip()
 
         if not dry_run:
             if self._data.get("areas") is None:
                 self._data["areas"] = CommentedMap()
             area_map = CommentedMap()
             area_map["name"] = clean_name
+            if clean_desc:
+                area_map["description"] = clean_desc
             area_map["categories"] = CommentedMap()
             self._data["areas"][raw_range] = area_map
             self.save(backup=backup)
             self._rebuild_views()
             return self._areas[raw_range]
 
-        return AreaRecord(area_range=raw_range, name=clean_name)
+        return AreaRecord(area_range=raw_range, name=clean_name, description=clean_desc)
 
     def add(
         self,
@@ -524,6 +598,7 @@ class JDTaxonomy:
         name: str,
         *,
         explicit_id: str | None = None,
+        description: str | None = None,
         dry_run: bool = False,
         backup: bool = False,
     ) -> CategoryRecord | JDEntry:
@@ -533,9 +608,23 @@ class JDTaxonomy:
             raise JDUsageError("Name cannot be empty")
         raw_parent = parent.strip()
         if raw_parent in self._areas:
-            return self._add_category(raw_parent, clean_name, explicit_num=explicit_id, dry_run=dry_run, backup=backup)
+            return self._add_category(
+                raw_parent,
+                clean_name,
+                explicit_num=explicit_id,
+                description=description,
+                dry_run=dry_run,
+                backup=backup,
+            )
         if self.get_category(raw_parent) is not None:
-            return self._add_id(raw_parent, clean_name, explicit_id=explicit_id, dry_run=dry_run, backup=backup)
+            return self._add_id(
+                raw_parent,
+                clean_name,
+                explicit_id=explicit_id,
+                description=description,
+                dry_run=dry_run,
+                backup=backup,
+            )
         raise JDError(f"Unknown parent area or category: '{parent}'")
 
     def _add_category(
@@ -544,6 +633,7 @@ class JDTaxonomy:
         clean_name: str,
         *,
         explicit_num: str | None = None,
+        description: str | None = None,
         dry_run: bool = False,
         backup: bool = False,
     ) -> CategoryRecord:
@@ -574,6 +664,7 @@ class JDTaxonomy:
             cat_prefix = cat_num
             new_key = cat_num if any(isinstance(k, str) for k in existing_cats.keys()) else int(cat_num)
 
+        clean_desc = (description or "").strip()
         if not dry_run:
             cats_map = area_node.get("categories")
             if cats_map is None:
@@ -581,6 +672,8 @@ class JDTaxonomy:
                 area_node["categories"] = cats_map
             entry_map = CommentedMap()
             entry_map["name"] = clean_name
+            if clean_desc:
+                entry_map["description"] = clean_desc
             cats_map[new_key] = entry_map
             self.save(backup=backup)
             self._rebuild_views()
@@ -588,14 +681,17 @@ class JDTaxonomy:
             assert rec is not None
             return rec
 
+        area_rec = self._areas[area_range]
         return CategoryRecord(
             area_range=area_range,
-            area_name=self._areas[area_range].name,
+            area_name=area_rec.name,
             raw_key=new_key,
             cat_num=cat_num,
             cat_prefix=cat_prefix,
             name=clean_name,
             has_ids=False,
+            description=clean_desc,
+            area_description=area_rec.description,
         )
 
     def _add_id(
@@ -604,6 +700,7 @@ class JDTaxonomy:
         clean_name: str,
         *,
         explicit_id: str | None = None,
+        description: str | None = None,
         dry_run: bool = False,
         backup: bool = False,
     ) -> JDEntry:
@@ -630,13 +727,20 @@ class JDTaxonomy:
 
         use_str_keys = any(isinstance(k, str) for k in existing_ids.keys())
         new_key: Any = f"{slot_int:02d}" if use_str_keys else slot_int
+        clean_desc = (description or "").strip()
 
         if not dry_run:
             ids_map = cat_node.get("ids")
             if ids_map is None:
                 ids_map = CommentedMap()
                 cat_node["ids"] = ids_map
-            ids_map[new_key] = clean_name
+            if clean_desc:
+                val = CommentedMap()
+                val["name"] = clean_name
+                val["description"] = clean_desc
+                ids_map[new_key] = val
+            else:
+                ids_map[new_key] = clean_name
             self.save(backup=backup)
             self._rebuild_views()
             created = self.get(full_jd)
@@ -652,40 +756,65 @@ class JDTaxonomy:
             area_range=cat_rec.area_range,
             area_name=cat_rec.area_name,
             is_category_only=False,
+            description=clean_desc,
+            cat_description=cat_rec.description,
+            area_description=cat_rec.area_description,
         )
 
     def rename(
         self,
         target: str,
-        new_name: str,
+        new_name: str | None = None,
         *,
+        description: str | None = None,
         dry_run: bool = False,
         backup: bool = False,
     ) -> AreaRecord | CategoryRecord | JDEntry:
-        clean_name = new_name.strip()
-        if not clean_name:
-            raise JDUsageError("New name cannot be empty")
+        if new_name is None and description is None:
+            raise JDUsageError("Provide a new name, --desc, or both")
+        clean_name: str | None = None
+        if new_name is not None:
+            clean_name = new_name.strip()
+            if not clean_name:
+                raise JDUsageError("New name cannot be empty")
+        clean_desc: str | None = description.strip() if description is not None else None
         raw = target.strip()
 
         if raw in self._areas:
+            area = self._areas[raw]
+            final_name = clean_name if clean_name is not None else area.name
+            final_desc = clean_desc if clean_desc is not None else area.description
             if not dry_run:
-                self._data["areas"][raw]["name"] = clean_name
+                node = self._data["areas"][raw]
+                node["name"] = final_name
+                if clean_desc is not None:
+                    if clean_desc:
+                        node["description"] = clean_desc
+                    else:
+                        node.pop("description", None)
                 self.save(backup=backup)
                 self._rebuild_views()
                 return self._areas[raw]
-            return AreaRecord(area_range=raw, name=clean_name)
+            return AreaRecord(area_range=raw, name=final_name, description=final_desc)
 
         cat = self.get_category(raw)
         if cat is not None:
             _, cat_node = self._find_category_node(cat.cat_prefix)
+            final_name = clean_name if clean_name is not None else cat.name
+            final_desc = clean_desc if clean_desc is not None else cat.description
             if not dry_run:
-                cat_node["name"] = clean_name
+                cat_node["name"] = final_name
+                if clean_desc is not None:
+                    if clean_desc:
+                        cat_node["description"] = clean_desc
+                    else:
+                        cat_node.pop("description", None)
                 self.save(backup=backup)
                 self._rebuild_views()
                 updated_cat = self.get_category(cat.cat_prefix)
                 assert updated_cat is not None
                 return updated_cat
-            return CategoryRecord(**{**cat.__dict__, "name": clean_name})
+            return CategoryRecord(**{**cat.__dict__, "name": final_name, "description": final_desc})
 
         entry = self.get(raw)
         if entry is None:
@@ -698,14 +827,27 @@ class JDTaxonomy:
         if target_key is None:
             raise JDError(f"Could not locate key for '{target}'")
 
+        final_name = clean_name if clean_name is not None else entry.name
+        final_desc = clean_desc if clean_desc is not None else entry.description
         if not dry_run:
-            ids_map[target_key] = clean_name
+            if final_desc:
+                existing = ids_map[target_key]
+                if isinstance(existing, dict):
+                    existing["name"] = final_name
+                    existing["description"] = final_desc
+                else:
+                    val = CommentedMap()
+                    val["name"] = final_name
+                    val["description"] = final_desc
+                    ids_map[target_key] = val
+            else:
+                ids_map[target_key] = final_name
             self.save(backup=backup)
             self._rebuild_views()
             updated = self.get(entry.jd_id)
             assert updated is not None
             return updated
-        return JDEntry(**{**entry.__dict__, "name": clean_name})
+        return JDEntry(**{**entry.__dict__, "name": final_name, "description": final_desc})
 
     def remove(
         self,
@@ -781,15 +923,18 @@ class JDTaxonomy:
         only_entry = self.get(scope) if scope and scope.strip() not in self._areas and self.get_category(scope) is None else None
         lines: list[str] = []
         for area, cats in self._scoped_areas(scope):
-            lines.append(f"{area.area_range} {area.name}")
+            area_suffix = f" - {area.description}" if area.description else ""
+            lines.append(f"{area.area_range} {area.name}{area_suffix}")
             for cat in cats:
-                lines.append(f"  {cat.cat_prefix} {cat.name}")
+                cat_suffix = f" - {cat.description}" if cat.description else ""
+                lines.append(f"  {cat.cat_prefix} {cat.name}{cat_suffix}")
                 for entry in self.entries(cat.cat_prefix):
                     if entry.is_category_only:
                         continue
                     if only_entry is not None and entry.jd_id != only_entry.jd_id:
                         continue
-                    lines.append(f"    {entry.jd_id} {entry.name}")
+                    entry_suffix = f" - {entry.description}" if entry.description else ""
+                    lines.append(f"    {entry.jd_id} {entry.name}{entry_suffix}")
         return "\n".join(lines) + "\n"
 
     def render_markdown(self, scope: str | None = None) -> str:
@@ -797,13 +942,19 @@ class JDTaxonomy:
         lines: list[str] = []
         for area, cats in self._scoped_areas(scope):
             lines.append(f"\n# {area.area_range} {area.name}")
+            if area.description:
+                lines.append(area.description)
             for cat in cats:
                 if cat.has_ids:
                     lines.append(f"## {cat.cat_prefix} {cat.name}")
+                    if cat.description:
+                        lines.append(cat.description)
                     for entry in self.entries(cat.cat_prefix):
                         if only_entry is not None and entry.jd_id != only_entry.jd_id:
                             continue
-                        lines.append(f"- {entry.jd_id} {entry.name}")
+                        entry_suffix = f": {entry.description}" if entry.description else ""
+                        lines.append(f"- {entry.jd_id} {entry.name}{entry_suffix}")
                 else:
-                    lines.append(f"- {cat.cat_prefix} {cat.name}")
+                    cat_suffix = f": {cat.description}" if cat.description else ""
+                    lines.append(f"- {cat.cat_prefix} {cat.name}{cat_suffix}")
         return ("\n".join(lines).strip() + "\n") if lines else ""

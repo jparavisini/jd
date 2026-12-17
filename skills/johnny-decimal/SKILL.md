@@ -31,6 +31,6 @@ Use `jd` for all taxonomy reads and writes; never hand-edit the taxonomy YAML.
 
 - Query first (`--json` for structured output): `jd search "<q>" --json`, `jd ls [scope] [--areas|--categories] [--format indented|markdown] --json`, `jd path <id> --json`, `jd next <scope> --json`.
 - If `jd search` returns no match, check `jd next <scope> --json` and propose an addition rather than guessing an ID.
-- Mutate only after explicit user confirmation (`--dry-run` previews): `jd add <parent> "<name>" [--id SLOT] [--area] --json`, `jd rename <id> "<name>" --json`, `jd rm <id> [--force] --json`.
+- Mutate only after explicit user confirmation (`--dry-run` previews): `jd add <parent> "<name>" [--id SLOT] [--desc "..."] [--area] --json`, `jd rename <id> ["<name>"] [--desc "..."] --json`, `jd rm <id> [--force] --json`.
 - Compose folder creation with `jd path`: `mkdir -p "$(jd path <id>)"`.
 - On non-zero exit (`1` state/missing file, `2` usage), report `stderr` and stop.

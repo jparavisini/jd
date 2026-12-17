@@ -71,10 +71,11 @@ cat jd.yaml | jd --index - ls --json
 # Manage areas, categories, and IDs
 jd next 10-19
 jd next 11
-jd add --area 30-39 "archive"
+jd add --area 30-39 "archive" --desc "retired projects and records"
 jd add 10-19 "taxes"
-jd add 11 "statements" --id 11.05 --dry-run
-jd rename 11.01 "checking statements"
+jd add 11 "statements" --id 11.05 --desc "monthly PDFs, 1099-INT" --dry-run
+jd rename 11.01 "checking statements" --desc "primary checking account"
+jd rename 11.02 --desc "high-yield savings and CDs"
 jd rm 11.05
 ```
 
@@ -86,12 +87,15 @@ See [examples/index.yaml](examples/index.yaml) (try `jd --index examples/index.y
 areas:
   "10-19":
     name: finance
+    description: personal money, accounts, and tax filings
     categories:
       11:
         name: banking
         ids:
           1: checking
-          2: savings
+          2:
+            name: savings
+            description: high-yield savings, CDs, APY, 1099-INT
       12:
         name: receipts
   "20-29":
