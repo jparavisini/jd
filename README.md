@@ -2,28 +2,30 @@
 
 A versatile Unix CLI for [Johnny.Decimal](https://johnnydecimal.com/) systems.
 
-Query, search, resolve paths, allocate slots, update, and render single- or multi-system (`SYS.AC.ID`) Johnny.Decimal taxonomies from the shell, scripts, editors, or agent workflows. Backed by plain YAML files you point to via config, environment variables, flags, or `stdin`.
+Single static Go binary for querying, searching, resolving paths, allocating slots, updating, and rendering single- or multi-system (`SYS.AC.ID`) Johnny.Decimal taxonomies from the shell, scripts, editors, or agent workflows. Backed by plain YAML files you point to via config, environment variables, flags, or `stdin`.
 
-Includes a portable [Agent Skill](https://agentskills.io/) at `skills/johnny-decimal/SKILL.md`.
+Includes a portable [Agent Skill](https://agentskills.io/) at `skills/johnny-decimal/SKILL.md`, also embedded directly in the binary (`jd --skill`).
 
 ## Design
 
 - **7 composable commands:** `ls`, `search`, `path`, `next`, `add`, `edit`, `rm`.
 - **Unix pipes by default:** Human tables on a TTY, tab-delimited or bare IDs/paths when piped (`--plain`), structured `--json` for tools, `-q` for exit-code checks, errors always on `stderr`.
 - **Exit codes:** `0` success, `1` runtime/state error (missing index, unknown ID, duplicate slot), `2` usage/argument error.
-- **Comment-preserving atomic writes:** Uses `ruamel.yaml` and atomic temp-file replacement; pass `--backup` to keep a `.bak` copy.
+- **Comment-preserving atomic writes:** Uses `yaml.v3` AST edits and atomic temp-file replacement; pass `--backup` to keep a `.bak` copy.
 - **Full Johnny.Decimal support:** Single-system (`AC.ID`) and multi-system (`SYS.AC.ID`, `[A-Z][0-9][0-9]`), areas (`10-19`), categories (`11`), category-only folders, leaf IDs (`11.01`), suffixed categories (`21.web` -> `21.web.01`), optional `description` fields, and configurable folder separators (`" "`, `"_"`, `"-"`).
 
 ## Install
 
 ```bash
-uv tool install git+https://github.com/jparavisini/jd
-# or editable from a local clone:
-uv tool install -e /path/to/jd
+# Go toolchain:
+go install github.com/jparavisini/jd/cmd/jd@latest
 
-# optional Agent Skill:
+# Or download a prebuilt binary from GitHub Releases, or build from source:
+go build -o ~/.local/bin/jd ./cmd/jd
+
+# Optional Agent Skill:
 npx skills add jparavisini/jd -g
-# or print the bundled SKILL.md directly:
+# Or print the bundled SKILL.md directly from the binary:
 jd --skill
 ```
 
@@ -136,10 +138,15 @@ areas:
           "01": design
 ```
 
+## Releases
+
+Push a semantic version tag (`git tag v0.1.0 && git push origin v0.1.0`) to trigger [.github/workflows/release.yml](.github/workflows/release.yml) via GoReleaser, building cross-platform binaries (`darwin`, `linux`, `windows` for `amd64`/`arm64`) and publishing a GitHub Release with SHA256 checksums.
+
 ## Development
 
 ```bash
-uv run pytest -v
+go vet ./...
+go test -race -v ./...
 ```
 
 ## License

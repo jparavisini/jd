@@ -7,7 +7,7 @@ description: >-
   indexes. Triggers: "Johnny.Decimal", "JDex", "find the JD for", "add a new
   JD", "next JD number", "JD path", "jd search", "jd add", "render JD index".
   Don't use for classifying or filing inbox documents.
-compatibility: Needs `jd` (`uv tool install git+https://github.com/jparavisini/jd`). Local files only.
+compatibility: Needs `jd` (`go install github.com/jparavisini/jd/cmd/jd@latest` or GitHub Release). Local files only.
 metadata:
   version: "0.2"
 ---
