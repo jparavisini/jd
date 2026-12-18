@@ -1,0 +1,23 @@
+# Example Johnny.Decimal taxonomy
+areas:
+  "10-19":
+    name: finance
+    description: personal money, accounts, and tax filings
+    categories:
+      11:
+        name: banking
+        ids:
+          1: checking
+          2:
+            name: savings
+            description: high-yield savings, CDs, APY, 1099-INT
+      12:
+        name: receipts
+        # Category without leaf IDs
+  "20-29":
+    name: projects
+    categories:
+      21.web:
+        name: website
+        ids:
+          "01": design
