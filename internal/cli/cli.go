@@ -48,12 +48,13 @@ type options struct {
 	force        bool
 	dryRun       bool
 	backup       bool
+	strict       bool
 }
 
 const rootUsage = `usage: jd [-h] [--config PATH] [--index PATH|-] [--root DIR]
           [--separator SEP] [--system SYS] [--json] [--plain] [-q]
           [--skill] [--version]
-          {ls,search,path,next,add,edit,rm} ...
+          {ls,search,path,next,add,edit,rm,doctor} ...
 
 A versatile Unix CLI for Johnny.Decimal systems.
 
@@ -65,6 +66,7 @@ commands:
   add       Add an area, category, or ID
   edit      Update name and/or description of an area, category, or ID
   rm        Remove an area, category, or ID
+  doctor    Audit taxonomy and filesystem for drift, collisions, and hygiene
 
 options:
   -h, --help            Show help and exit
@@ -88,6 +90,7 @@ var subUsage = map[string]string{
 	"add":    "usage: jd add <parent> <name> [--id SLOT] [--desc TEXT] [--area] [--dry-run] [--backup] [global flags]\n",
 	"edit":   "usage: jd edit <target> [--name NAME] [--desc TEXT] [--dry-run] [--backup] [global flags]\n",
 	"rm":     "usage: jd rm <target> [--force] [--dry-run] [--backup] [global flags]\n",
+	"doctor": "usage: jd doctor [--all] [--strict] [global flags]\n",
 }
 
 var commandFlags = map[string]map[string]bool{
@@ -98,6 +101,7 @@ var commandFlags = map[string]map[string]bool{
 	"add":    {"--id": true, "--desc": true, "--description": true, "--area": true, "--dry-run": true, "--backup": true},
 	"edit":   {"--name": true, "--desc": true, "--description": true, "--dry-run": true, "--backup": true},
 	"rm":     {"--force": true, "--dry-run": true, "--backup": true},
+	"doctor": {"--all": true, "--strict": true},
 }
 
 func isTTY(v any) bool {
@@ -304,6 +308,9 @@ func parseArgs(argv []string) (options, error) {
 		case "--backup":
 			o.backup = true
 			o.usedFlags = append(o.usedFlags, name)
+		case "--strict":
+			o.strict = true
+			o.usedFlags = append(o.usedFlags, name)
 		default:
 			return o, &taxonomy.UsageError{Msg: fmt.Sprintf("Unknown flag: '%s'", name)}
 		}
@@ -411,6 +418,8 @@ func Run(argv []string, in io.Reader, out, errOut io.Writer, version string) int
 		runErr = cmdEdit(o, reg, mode, out)
 	case "rm":
 		runErr = cmdRm(o, reg, mode, out)
+	case "doctor":
+		return cmdDoctor(o, reg, mode, out, errOut)
 	}
 	if runErr != nil {
 		return handleErr(errOut, runErr, asJSON)
@@ -893,6 +902,79 @@ func cmdRm(o options, reg *taxonomy.Registry, mode string, out io.Writer) error 
 	}
 	emitText(out, removed.ID(), o.quiet, true)
 	return nil
+}
+
+func cmdDoctor(o options, reg *taxonomy.Registry, mode string, out, errOut io.Writer) int {
+	if len(o.args) > 0 {
+		return handleErr(errOut, &taxonomy.UsageError{Msg: "doctor takes no positional arguments (use --system SYS or --all)"}, mode == "json")
+	}
+	scoped, err := reg.Targets("", o.system, o.allSystems)
+	if err != nil {
+		return handleErr(errOut, err, mode == "json")
+	}
+
+	allRoots := make([]string, 0)
+	for _, cfg := range reg.SystemConfigs() {
+		if cfg.Root != "" {
+			allRoots = append(allRoots, cfg.Root)
+		}
+	}
+
+	var combined taxonomy.DoctorReport
+	sysNames := make([]string, 0, len(scoped))
+	for _, st := range scoped {
+		sysNames = append(sysNames, st.Taxonomy.System)
+		rep := st.Taxonomy.Doctor(taxonomy.DoctorOptions{ExcludeRoots: allRoots})
+		combined.Findings = append(combined.Findings, rep.Findings...)
+		combined.Summary.Errors += rep.Summary.Errors
+		combined.Summary.Warnings += rep.Summary.Warnings
+		combined.Summary.Info += rep.Summary.Info
+	}
+	combined.Sort()
+
+	failed := combined.Summary.Errors > 0 || (o.strict && combined.Summary.Warnings > 0)
+	ok := !failed
+
+	if mode == "json" {
+		findings := combined.Findings
+		if findings == nil {
+			findings = []taxonomy.DoctorFinding{}
+		}
+		emitJSON(out, map[string]any{
+			"ok":       ok,
+			"systems":  sysNames,
+			"summary":  combined.Summary,
+			"findings": findings,
+		}, o.quiet)
+	} else if mode == "plain" {
+		lines := make([]string, len(combined.Findings))
+		for i, f := range combined.Findings {
+			lines[i] = fmt.Sprintf("%s\t%s\t%s\t%s\t%s\t%s", f.Severity, f.System, f.Check, f.Target, f.Path, f.Message)
+		}
+		emitText(out, strings.Join(lines, "\n"), o.quiet, true)
+	} else {
+		var lines []string
+		for _, f := range combined.Findings {
+			prefix := strings.ToUpper(f.Severity)
+			sysTag := ""
+			if f.System != "" {
+				sysTag = "[" + f.System + "] "
+			}
+			lines = append(lines, fmt.Sprintf("%-5s %s%-20s %s", prefix, sysTag, f.Check, f.Message))
+		}
+		status := "OK"
+		if failed {
+			status = "FAIL"
+		}
+		lines = append(lines, fmt.Sprintf("%s: %d error(s), %d warning(s), %d info",
+			status, combined.Summary.Errors, combined.Summary.Warnings, combined.Summary.Info))
+		emitText(out, strings.Join(lines, "\n"), o.quiet, true)
+	}
+
+	if failed {
+		return 1
+	}
+	return 0
 }
 
 func entriesToMaps(entries []taxonomy.Entry) []map[string]any {

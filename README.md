@@ -8,7 +8,7 @@ Includes a portable [Agent Skill](https://agentskills.io/) at `skills/johnny-dec
 
 ## Design
 
-- **7 composable commands:** `ls`, `search`, `path`, `next`, `add`, `edit`, `rm`.
+- **8 composable commands:** `ls`, `search`, `path`, `next`, `add`, `edit`, `rm`, `doctor`.
 - **Unix pipes by default:** Human tables on a TTY, tab-delimited or bare IDs/paths when piped (`--plain`), structured `--json` for tools, `-q` for exit-code checks, errors always on `stderr`.
 - **Exit codes:** `0` success, `1` runtime/state error (missing index, unknown ID, duplicate slot), `2` usage/argument error.
 - **Comment-preserving atomic writes:** Uses `yaml.v3` AST edits and atomic temp-file replacement; pass `--backup` to keep a `.bak` copy.

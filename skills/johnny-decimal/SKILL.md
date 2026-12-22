@@ -29,7 +29,7 @@ Source: [johnnydecimal.com/documentation](https://johnnydecimal.com/documentatio
 
 Use `jd` for all taxonomy reads and writes; never hand-edit the taxonomy YAML.
 
-- Query first (`--json` for structured output; `--all` spans all configured systems, `--system SYS` or a `SYS.` prefix targets one): `jd search "<q>" [--all] --json`, `jd ls [scope] [--systems|--areas|--categories|--all] [--format indented|markdown] --json`, `jd path <id> --json`, `jd next <scope> --json`.
+- Query first (`--json` for structured output; `--all` spans all configured systems, `--system SYS` or a `SYS.` prefix targets one): `jd search "<q>" [--all] --json`, `jd ls [scope] [--systems|--areas|--categories|--all] [--format indented|markdown] --json`, `jd path <id> --json`, `jd next <scope> --json`, `jd doctor [--all] [--strict] --json`.
 - If `jd search` returns no match, check `jd next <scope> --json` and propose an addition rather than guessing an ID.
 - Mutate only after explicit user confirmation (`--dry-run` previews): `jd add <parent> "<name>" [--id SLOT] [--desc "..."] [--area] --json`, `jd edit <id> [--name "..."] [--desc "..."] --json`, `jd rm <id> [--force] --json`.
 - Compose folder creation with `jd path`: `mkdir -p "$(jd path <id>)"`.
